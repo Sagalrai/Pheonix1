@@ -36,7 +36,7 @@ The website's Node.js server reports page visits, API responses, searches, and f
 
 `lib/auth.mjs` is the only deliberately vulnerable website source file. Its SQL query
 interpolates the username and password hash into SQL text. Phoenix's local Semgrep rule
-`phoenix.sql-injection` reports the exact matched line and source snippet. No other
+`phoenix.sql-string-building` reports the exact matched line and source snippet. No other
 vulnerable behavior is added to the running demo website; other security categories are
 covered by isolated Semgrep rule tests, not by executable website routes.
 

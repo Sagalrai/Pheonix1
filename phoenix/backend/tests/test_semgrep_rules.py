@@ -86,7 +86,10 @@ class SemgrepRuleTests(unittest.TestCase):
 
         findings = scan(website)
 
-        sql_findings = [finding for finding in findings if finding["rule_id"] == "phoenix.sql-injection"]
+        sql_findings = [
+            finding for finding in findings
+            if finding["rule_id"] == "phoenix.sql-string-building"
+        ]
         self.assertEqual(len(sql_findings), 1)
         finding = sql_findings[0]
         self.assertEqual(finding["file"], "lib/auth.mjs")
