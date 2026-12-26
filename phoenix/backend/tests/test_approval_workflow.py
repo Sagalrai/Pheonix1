@@ -319,8 +319,8 @@ class ApprovalWorkflowTests(unittest.TestCase):
             headers=self.headers,
             json={"allow_gemini": True},
         )
-        self.assertEqual(enabled.status_code, 200, enabled.text)
-        self.assertTrue(models.query(
+        self.assertEqual(enabled.status_code, 410, enabled.text)
+        self.assertFalse(models.query(
             "SELECT gemini_enabled FROM projects WHERE id=?", (project["id"],)
         )[0]["gemini_enabled"])
 
@@ -350,73 +350,53 @@ class ApprovalWorkflowTests(unittest.TestCase):
         self.assertEqual(response.json()["status"], "queued")
         investigate.assert_called_once_with("demo", self.target)
 
-    def test_detection_proposal_and_isolated_verification_wait_for_approval(self):
-        diff = "".join(difflib.unified_diff(
-            ORIGINAL_SOURCE.splitlines(True),
-            PATCHED_SOURCE.splitlines(True),
-            "a/lib/auth.mjs",
-            "b/lib/auth.mjs",
-        ))
-        proposal = {
-            "diff": diff,
-            "patched": PATCHED_SOURCE,
-            "original": ORIGINAL_SOURCE,
-            "base_sha": sha(ORIGINAL_SOURCE),
-            "assessment": ASSESSMENT,
-            "explanation": "Values are bound separately.",
-            "remaining_risks": "Other query paths still need review.",
-        }
-
-        with patch.object(pipeline, "assess", return_value=ASSESSMENT), patch.object(
-            pipeline, "generate", return_value=proposal
-        ):
+    def test_scan_persists_deterministic_finding_without_ai_or_patch(self):
+        finding = self.finding_fixture(
+            evidence="const sql = `SELECT * FROM users WHERE username = '${username}'`;",
+            line=3,
+            line_end=3,
+            detection_source="Semgrep",
+        )
+        with patch.object(pipeline, "scan", return_value=[finding]), patch.object(
+            pipeline, "assess"
+        ) as assess, patch.object(pipeline, "generate") as generate, patch.object(
+            pipeline, "verify_stages"
+        ) as verify:
             pipeline.investigate("demo", self.target)
 
         findings = models.query("SELECT * FROM findings WHERE project='demo'", ())
         self.assertEqual(len(findings), 1)
-        self.assertEqual(findings[0]["status"], "awaiting_approval")
-        self.assertEqual(findings[0]["application_status"], "awaiting_approval")
-        self.assertIn("Tests passed in Docker", findings[0]["logs"])
-        self.assertIn("Semgrep rescan: PASS", findings[0]["logs"])
-        self.assertEqual(findings[0]["finding_status"], "repair_proposed")
+        self.assertEqual(findings[0]["status"], "detected")
+        self.assertEqual(findings[0]["application_status"], "not_requested")
+        self.assertEqual(findings[0]["finding_status"], "potential")
+        self.assertEqual(findings[0]["file"], "lib/auth.mjs")
+        self.assertEqual(findings[0]["line"], 3)
+        self.assertEqual(findings[0]["line_end"], 3)
+        self.assertEqual(findings[0]["detection_source"], "Semgrep")
+        self.assertEqual(findings[0]["evidence"], finding["evidence"])
+        assess.assert_not_called()
+        generate.assert_not_called()
+        verify.assert_not_called()
         self.assertEqual(models.query(
             "SELECT COUNT(*) AS count FROM repair_proposals WHERE finding_id=?",
             (findings[0]["id"],),
         )[0]["count"], 1)
         self.assertEqual(self.original_path.read_bytes(), self.original_bytes)
 
-    def test_gemini_failure_keeps_the_issue_and_is_not_a_test_failure(self):
+    def test_scan_does_not_call_gemini_even_when_project_setting_is_legacy_enabled(self):
+        models.query("UPDATE projects SET gemini_enabled=1 WHERE id='demo'")
         finding = self.finding_fixture()
         with patch.object(pipeline, "scan", return_value=[finding]), patch.object(
-            pipeline,
-            "assess",
-            side_effect=GeminiRequestError(
-                "Phoenix could not connect to Gemini. Check the internet connection and try again.",
-                kind="network",
-                retryable=True,
-                attempts=3,
-            ),
-        ), patch.object(pipeline, "verify_stages") as verify:
+            pipeline, "assess"
+        ) as assess, patch.object(pipeline, "generate") as generate:
             pipeline.investigate("demo", self.target)
 
         stored = models.query("SELECT * FROM findings WHERE project='demo'", ())[0]
         self.assertEqual(stored["status"], "detected")
         self.assertEqual(stored["application_status"], "not_requested")
-        self.assertEqual(stored["repair_status"], "failed")
-        self.assertEqual(stored["error_stage"], "repair_generation")
-        self.assertEqual(stored["docker_status"], "not_started")
         self.assertEqual(stored["finding_status"], "potential")
-        self.assertTrue(stored["retryable"])
-        verify.assert_not_called()
-        attempts = models.query(
-            "SELECT stage,result FROM workflow_attempts WHERE finding_id=?",
-            (stored["id"],),
-        )
-        self.assertTrue(any(
-            item["stage"] == "repair_generation" and item["result"] == "failed"
-            for item in attempts
-        ))
-        self.assertFalse(any(item["stage"] == "docker_verification" for item in attempts))
+        assess.assert_not_called()
+        generate.assert_not_called()
 
     def test_retry_uses_the_same_finding_and_keeps_both_attempts(self):
         finding = self.finding_fixture()
