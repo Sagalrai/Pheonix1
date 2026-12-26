@@ -509,6 +509,11 @@ def investigate(project: str, target: Path):
                 record_attempt(project, old["id"], "detection", "passed",
                                "This issue is no longer in the code, so Phoenix closed it.")
         for finding in findings:
+            source_revision = query(
+                "SELECT source_revision FROM source_connections WHERE project=?",
+                (project,),
+            )
+            revision = source_revision[0]["source_revision"] if source_revision else ""
             existing = query(
                 """SELECT id FROM findings
                    WHERE project=? AND fingerprint=?
@@ -529,10 +534,7 @@ def investigate(project: str, target: Path):
                         finding["finding_status"], finding["rule_id"], finding["evidence"],
                         finding["root_cause"], finding["impact"], finding["recommended_fix"],
                         finding["security_property"],
-                        query(
-                            "SELECT source_revision FROM source_connections WHERE project=?",
-                            (project,),
-                        )[0]["source_revision"],
+                        revision,
                         existing[0]["id"], project,
                     ),
                 )
@@ -545,11 +547,6 @@ def investigate(project: str, target: Path):
                     f"{finding['file']}:{finding['line']} — {finding['message']}",
                 )
                 continue
-            source_revision = query(
-                "SELECT source_revision FROM source_connections WHERE project=?",
-                (project,),
-            )
-            revision = source_revision[0]["source_revision"] if source_revision else ""
             finding_id = query(
                 """INSERT INTO findings(
                        project,ts,file,line,line_end,message,status,severity,category,
