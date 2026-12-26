@@ -34,7 +34,7 @@ TARGET_ROOT = configured_path("PHOENIX_TARGET_ROOT", DEFAULT_TARGET.parent)
 def ensure_default_project():
     query(
         """INSERT OR IGNORE INTO projects(id,name,target_path,created_at,gemini_enabled)
-           VALUES(?,?,?,?,1)""",
+           VALUES(?,?,?,?,0)""",
         ("demo", "Phoenix Test Website", str(DEFAULT_TARGET), time.time()),
     )
     query(
