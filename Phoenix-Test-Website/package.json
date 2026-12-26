@@ -1,0 +1,21 @@
+{
+  "name": "phoenix-demo",
+  "private": true,
+  "scripts": {
+    "dev": "next dev -p 3000 -H ${HOST:-127.0.0.1}",
+    "build": "next build",
+    "start": "next start -p 3000 -H ${HOST:-127.0.0.1}",
+    "test": "node --test test/*.test.mjs",
+    "demo:reset": "node scripts/reset-demo.mjs"
+  },
+  "dependencies": {
+    "better-sqlite3": "13.2.0",
+    "next": "16.5.3",
+    "phoenix-agent": "file:../phoenix/monitoring-agent/phoenix-agent",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "allowScripts": {
+    "better-sqlite3@13.2.0": true
+  }
+}

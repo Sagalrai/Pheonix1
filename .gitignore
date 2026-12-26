@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+**/node_modules/
+**/.next/
+**/.phoenix-build/
+**/.venv/
+**/__pycache__/
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/.phoenix-backups/
