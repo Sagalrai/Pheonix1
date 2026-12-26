@@ -34,7 +34,15 @@ The website's Node.js server reports page visits, API responses, searches, and f
 
 ## Deliberately vulnerable source
 
-`lib/auth.mjs` contains a local SQL-injection fixture. Reset it explicitly:
+`lib/auth.mjs` is the only deliberately vulnerable website source file. Its SQL query
+interpolates the username and password hash into SQL text. Phoenix's local Semgrep rule
+`phoenix.sql-injection` reports the exact matched line and source snippet. No other
+vulnerable behavior is added to the running demo website; other security categories are
+covered by isolated Semgrep rule tests, not by executable website routes.
+
+Phoenix's source scan uses deterministic local rules. AI finding analysis and AI-generated
+repairs are disabled. The demo fixture is not a request to test against external services.
+Reset it explicitly:
 
 ```bash
 npm run demo:reset

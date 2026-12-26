@@ -75,6 +75,27 @@ export function safeRender(element, req) {
 
 
 class SemgrepRuleTests(unittest.TestCase):
+    def test_scans_real_local_demo_fixture_with_exact_project_relative_location(self):
+        website = Path(__file__).resolve().parents[3] / "Phoenix-Test-Website"
+        fixture = website / "lib/auth.mjs"
+        source_lines = fixture.read_text().splitlines()
+        expected_line = next(
+            index for index, line in enumerate(source_lines, start=1)
+            if "const sql = `SELECT id, username FROM users" in line
+        )
+
+        findings = scan(website)
+
+        sql_findings = [finding for finding in findings if finding["rule_id"] == "phoenix.sql-injection"]
+        self.assertEqual(len(sql_findings), 1)
+        finding = sql_findings[0]
+        self.assertEqual(finding["file"], "lib/auth.mjs")
+        self.assertEqual(finding["line"], expected_line)
+        self.assertEqual(finding["line_end"], expected_line)
+        self.assertEqual(finding["detection_source"], "Semgrep")
+        self.assertEqual(finding["finding_status"], "potential")
+        self.assertIn(source_lines[expected_line - 1].strip(), finding["evidence"])
+
     def test_detects_supported_patterns_and_keeps_safe_examples_clear(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory)
@@ -103,6 +124,7 @@ class SemgrepRuleTests(unittest.TestCase):
         self.assertTrue(expected <= categories, expected - categories)
         self.assertTrue(all(finding["finding_status"] == "potential" for finding in findings))
         self.assertTrue(all(finding["confidence"] in {"high", "medium", "low"} for finding in findings))
+        self.assertTrue(all(finding["detection_source"] == "Semgrep" for finding in findings))
         self.assertFalse(any(
             finding["category"] in {"SQL Injection", "Cross-Site Scripting (XSS)"}
             and finding["line"] >= VULNERABLE_SOURCE.splitlines().index(

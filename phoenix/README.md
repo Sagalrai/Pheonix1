@@ -10,20 +10,20 @@ The intentionally vulnerable demo is kept beside it in:
 
 Do not develop Phoenix in standalone folders under `~/Downloads/`; those copies are retired.
 
-Phoenix is a security platform with two independent project connections: runtime monitoring for a deployed backend and source code for security scanning. The dashboard, API, scanner, repair proposal flow, and SQLite state live here. The intentionally vulnerable sample app is separate, in `../Phoenix-Test-Website/`.
+Phoenix is a security platform with two independent project connections: runtime monitoring for a backend and source code for local security scanning. The dashboard, API, deterministic Semgrep scanner, and SQLite state live here. The intentionally vulnerable sample app is separate, in `../Phoenix-Test-Website/`.
 
 Phoenix does not probe remote hosts or fetch Render logs automatically. A runtime heartbeat confirms that the agent is online; structured runtime events must be sent by the application separately. Source scanning supports a GitHub repository or an explicitly registered local folder.
 
 ## Quick start
 
-You need Python 3.11+, Node.js 20 and Docker (for testing fixes). A Gemini API key is optional.
+You need Python 3.11+ and Node.js 20. Semgrep runs locally; source finding analysis does not require an AI API key or Docker.
 
-    ./setup.sh    # creates .env with random keys, installs everything, builds the test sandbox
+    ./setup.sh    # creates .env with random keys and installs dependencies
     ./start.sh
 
 Open <http://localhost:3001> and enter the `PHOENIX_ADMIN_KEY` value from `.env`.
 
-For AI attack reviews and fix proposals, add `GEMINI_API_KEY` to `.env` and restart. An OpenAI key will not work.
+AI finding analysis, AI-generated explanations, and repair generation/application are disabled.
 
 ## The dashboard
 
@@ -37,9 +37,9 @@ For AI attack reviews and fix proposals, add `GEMINI_API_KEY` to `.env` and rest
   If the backend is already running and you want to start both dashboards manually, use `npm run dev:3001` and `npm run dev:3002` in separate terminals from `dashboard/`. The instances use `.phoenix-build` and `.phoenix-build-3002`, respectively, so their Next.js development state and lock files remain isolated. Both use the backend at `http://localhost:8000`; the backend permits only the explicitly configured dashboard origin plus these local loopback origins.
 - **Home**: what to fix first, recent attack attempts and missing setup.
 - **Coverage**: detector-backed category status, confidence, last scan/event, open findings, accepted risks and unsupported areas.
-- **Issues**: how each issue can be attacked, how to fix it, the proposed change and its history.
+- **Findings**: deterministic rule findings with exact source path, line range, excerpt, rule ID, confidence and explanation. Filter by severity/category and navigate findings in the same file.
 - **Attacks**: suspicious requests reported by connected apps, with what to do about each.
-- **Setup**: readiness checks, projects, independent runtime and source connections, and AI consent per project.
+- **Setup**: projects and independent runtime and source connections.
 
 Issues are ordered by severity, scanner confidence and whether monitoring saw related attempts in the last 7 days. Guidance for each rule works without AI. Issues that disappear from the code are closed on the next scan.
 
@@ -65,13 +65,11 @@ The SQLite database remains at `backend/phoenix.db`; isolated repair backups are
 In the dashboard, open **Setup** and create a project. You can connect source independently from runtime:
 
 - **GitHub:** use a fine-grained token limited to read-only repository Contents and Metadata. Phoenix downloads a bounded source archive, excludes environment files and common generated directories, and stores the credential encrypted at rest. The token is not returned in normal API responses. GitHub App/OAuth authorization is not implemented yet.
-- **Local folder:** choose an existing directory beneath `PHOENIX_TARGET_ROOT` (by default, the directory containing `Phoenix-Test-Website`). Local scan/repair compatibility currently requires `lib/` and `package.json`; Phoenix rejects paths inside or above its own product directory.
+- **Local folder:** choose an existing directory beneath `PHOENIX_TARGET_ROOT` (by default, the directory containing `Phoenix-Test-Website`). Local source connection currently requires `lib/` and `package.json`; Phoenix rejects paths inside or above its own product directory.
 
-Choose **Scan source** to check connected source files. Phoenix keeps findings and repair history in its local database. Gemini is off for new projects until you turn it on; when enabled, matching source and issue details may be sent to Google Gemini. The sample project stays enabled to preserve the existing workflow. Phoenix waits up to 30 seconds for each Gemini request and makes up to three attempts for temporary network or server errors. It uses exponential backoff and follows the service's retry instructions. It does not retry authentication, model, or other permanent request errors.
+Choose **Scan source** to run local Semgrep rules on connected source files. Phoenix stores each finding's project-relative path, matched line range, source excerpt, rule identifier, severity, confidence and deterministic rule guidance. Re-scans refresh location and evidence when a finding moves. Findings are heuristic/potential unless a deterministic rule explicitly establishes stronger evidence.
 
-Phoenix checks a suggested fix before testing it in a temporary Docker container with internet access turned off. A fix that passes still waits for your approval. After approval, Phoenix checks that the original file has not changed, saves a backup, applies the change, then tests it again. If those final checks fail, Phoenix restores the backup. Automatic fixes work on issues inside a named function. Login attack tests run only for `lib/auth.mjs`; other fixes are checked with the project's `npm test`, a syntax check and a rescan, so review them carefully.
-
-Each issue's **History** keeps previous attempts and shows whether scanning, Gemini, fix checks, Docker tests, the security rescan, approval, or applying the fix failed. Technical details are expandable. When a temporary Gemini failure can be retried, you can ask Phoenix to try again; it updates the same issue instead of creating another one.
+Source scanning does not generate or apply fixes. Phoenix does not send source code to Gemini or OpenAI.
 
 `PHOENIX_TARGET` selects the default sample project; `PHOENIX_TARGET_ROOT` controls which local directories can be registered. Relative paths in `.env` resolve from `backend/`.
 
@@ -109,9 +107,8 @@ For the complete local demo, start `./start.sh` from this directory (API on port
 
 - Backend: `http://localhost:8000`; dashboard: `http://localhost:3001`.
 - The API and dashboard bind to loopback by default. Keep them local; do not expose the admin key.
-- The dashboard keeps the admin key in memory only. API health reports whether Gemini is configured, never the key.
+- The dashboard keeps the admin key in memory only.
 - Dashboard API authentication uses the `X-Admin-Key` request header; the API does not use browser cookies or Phoenix API WebSockets. The 3002 local origins are explicitly allowlisted without enabling credentialed CORS.
 - For a hosted dashboard, set `NEXT_PUBLIC_API_URL` in the dashboard build environment to the reachable Phoenix API origin and set backend `DASHBOARD_ORIGIN` to the dashboard's HTTPS origin. The local `start.sh` configures localhost values.
-- Docker is used only by the isolated verification runner. The Phoenix backend itself runs on the host and does not receive a Docker socket through Compose.
-- Without Docker, scans and findings still work, but isolated verification will report an explicit failure.
+- Source scanning and findings run locally with Semgrep; Docker is not part of this workflow.
 - `docker-compose.yml` is intentionally not used to start the backend: keeping verification on the host avoids granting the dashboard/backend container access to the host Docker socket. `./start.sh` starts the complete local product.
