@@ -53,8 +53,9 @@ export default function Dashboard() {
     setBusy(true);
     setMessage(null);
     try {
-      await work((path, options) => request(path, key, options));
+      const result = await work((path, options) => request(path, key, options));
       setMessage({ text: done });
+      return result;
     } catch (error) {
       setMessage({ error: true, text: error.message });
     } finally {

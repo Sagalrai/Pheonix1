@@ -55,6 +55,29 @@ def init():
     query("""CREATE TABLE IF NOT EXISTS projects(
              id TEXT PRIMARY KEY, name TEXT NOT NULL, target_path TEXT NOT NULL UNIQUE,
              created_at REAL NOT NULL, gemini_enabled INTEGER NOT NULL DEFAULT 0)""")
+    query("""CREATE TABLE IF NOT EXISTS connection_tokens(
+             id INTEGER PRIMARY KEY,
+             project TEXT NOT NULL,
+             token_hash TEXT NOT NULL UNIQUE,
+             token_prefix TEXT NOT NULL,
+             status TEXT NOT NULL DEFAULT 'active',
+             created_at REAL NOT NULL,
+             revoked_at REAL,
+             rotated_to INTEGER,
+             UNIQUE(project, token_hash),
+             FOREIGN KEY(project) REFERENCES projects(id) ON DELETE CASCADE)""")
+    query("""CREATE TABLE IF NOT EXISTS agents(
+             id INTEGER PRIMARY KEY,
+             project TEXT NOT NULL,
+             agent_id TEXT NOT NULL,
+             agent_name TEXT NOT NULL DEFAULT 'website',
+             agent_version TEXT NOT NULL DEFAULT 'unknown',
+             status TEXT NOT NULL DEFAULT 'pending',
+             first_connected_at REAL NOT NULL,
+             last_heartbeat_at REAL,
+             disconnected_at REAL,
+             UNIQUE(project, agent_id),
+             FOREIGN KEY(project) REFERENCES projects(id) ON DELETE CASCADE)""")
 
     columns = {c["name"] for c in query("PRAGMA table_info(findings)")}
     migrations = {
@@ -100,6 +123,15 @@ def init():
     project_columns = {c["name"] for c in query("PRAGMA table_info(projects)")}
     if "gemini_enabled" not in project_columns:
         query("ALTER TABLE projects ADD COLUMN gemini_enabled INTEGER NOT NULL DEFAULT 0")
+    project_migrations = {
+        "website_url": "TEXT NOT NULL DEFAULT ''",
+        "owner_id": "TEXT NOT NULL DEFAULT 'admin'",
+        "connection_status": "TEXT NOT NULL DEFAULT 'pending'",
+        "last_heartbeat_at": "REAL",
+    }
+    for name, definition in project_migrations.items():
+        if name not in project_columns:
+            query(f"ALTER TABLE projects ADD COLUMN {name} {definition}")
     attempt_columns = {
         column["name"] for column in query("PRAGMA table_info(workflow_attempts)")
     }

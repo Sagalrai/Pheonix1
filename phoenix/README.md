@@ -59,14 +59,23 @@ Each issue's **History** keeps previous attempts and shows whether scanning, Gem
 
 `PHOENIX_TARGET` selects the default sample project; `PHOENIX_TARGET_ROOT` controls which local directories can be registered. Relative paths in `.env` resolve from `backend/`.
 
+## Connect a website from the dashboard
+
+Open **Setup**, choose **Connect website**, and enter a project name and website URL.
+Phoenix creates the project and displays a connection token once. Add these values to the website's `.env`:
+
+```dotenv
+PHOENIX_API_URL=https://your-phoenix-server.example
+PHOENIX_PROJECT_TOKEN=your-one-time-project-token
+```
+
+For local development, `http://127.0.0.1:8000` is allowed. Remote Phoenix servers must use HTTPS.
+The website agent sends heartbeats and login events using only the project token. It never receives the Phoenix admin key.
+Rotating or disconnecting a project immediately invalidates its old credential.
+
 ## Connect application monitoring
 
-The event receiver accepts signed agent events at `POST /events`; the JWT project claim selects a registered project. The token for the sample project is generated locally:
-
-       cd backend
-       python main.py token
-
-For another registered project, pass its project ID: `python main.py token <project-id>`. Tokens expire after seven days. Configure the target app's server environment with `PHOENIX_URL=http://localhost:8000` and `PHOENIX_AGENT_TOKEN=<generated-token>`. The agent reports login metadata only; it does not transmit passwords.
+The event receiver accepts project connection tokens at `POST /events`. Phoenix derives the project from the token and never trusts a project ID supplied by the website. Configure the target app with `PHOENIX_API_URL` and `PHOENIX_PROJECT_TOKEN`. The agent reports login metadata only; it does not transmit passwords or arbitrary files.
 
 The separate sample site can be started independently:
 

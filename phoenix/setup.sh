@@ -9,7 +9,7 @@ done
 
 [ -f .env ] || cp .env.example .env
 chmod 600 .env
-for name in PHOENIX_JWT_SECRET PHOENIX_ADMIN_KEY; do
+for name in PHOENIX_ADMIN_KEY; do
   if ! grep -q "^$name=." .env; then
     value="$(openssl rand -hex 32)"
     grep -v "^$name=" .env > .env.tmp || true

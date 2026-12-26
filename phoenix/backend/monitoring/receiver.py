@@ -1,12 +1,12 @@
-"""Agent event receiver. The JWT decides the project, never the request body."""
+"""Agent event receiver. The project connection token decides the project."""
 import json, os, time
-import jwt
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
 from pydantic import BaseModel, Field
 from analysis.findings import investigate
 from database.models import query, log
 from monitoring.log_analyzer import analyze, analyze_failures
 from project_registry import project_target
+from connection_tokens import hash_project_token
 
 router = APIRouter()
 
@@ -17,15 +17,60 @@ class Event(BaseModel):
     ip: str = Field(max_length=64)
 
 def project_of(authorization: str = Header("")):
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(401, "Invalid agent authorization")
     try:
-        claims = jwt.decode(authorization.removeprefix("Bearer "), os.environ["PHOENIX_JWT_SECRET"],
-                            algorithms=["HS256"], options={"require": ["exp", "project"]})
-        project = claims["project"]
-        if not isinstance(project, str) or not query("SELECT id FROM projects WHERE id=?", (project,)):
-            raise HTTPException(401, "Invalid agent project")
-        return project
-    except jwt.PyJWTError:
-        raise HTTPException(401, "Invalid agent token")
+        digest = hash_project_token(token)
+    except ValueError:
+        raise HTTPException(400, "Invalid connection token")
+    row = query(
+        """SELECT t.project FROM connection_tokens t
+           JOIN projects p ON p.id=t.project
+           WHERE t.token_hash=? AND t.status='active'""",
+        (digest,),
+    )
+    if not row:
+        raise HTTPException(401, "Connection token is invalid or revoked")
+    return row[0]["project"]
+
+class Connection(BaseModel):
+    agent_id: str = Field(min_length=8, max_length=128)
+    agent_name: str = Field(default="website", max_length=100)
+    agent_version: str = Field(default="unknown", max_length=40)
+
+def register(project: str, connection: Connection):
+    now = time.time()
+    query(
+        """INSERT INTO agents(project,agent_id,agent_name,agent_version,status,
+                               first_connected_at,last_heartbeat_at)
+           VALUES(?,?,?,?,?,?,?)
+           ON CONFLICT(project,agent_id) DO UPDATE SET
+               agent_name=excluded.agent_name,
+               agent_version=excluded.agent_version,
+               status='connected',
+               last_heartbeat_at=excluded.last_heartbeat_at,
+               disconnected_at=NULL""",
+        (project, connection.agent_id, connection.agent_name,
+         connection.agent_version, "connected", now, now),
+    )
+    query(
+        "UPDATE projects SET connection_status='connected',last_heartbeat_at=? WHERE id=?",
+        (now, project),
+    )
+    log(project, f"Website agent connected: {connection.agent_name} {connection.agent_version}")
+
+@router.post("/agent/connect")
+def connect(connection: Connection, authorization: str = Header("")):
+    project = project_of(authorization)
+    register(project, connection)
+    return {"ok": True, "connection_status": "connected"}
+
+@router.post("/agent/heartbeat")
+def heartbeat(connection: Connection, authorization: str = Header("")):
+    project = project_of(authorization)
+    register(project, connection)
+    return {"ok": True, "connection_status": "connected"}
 
 @router.get("/agent/ping")
 def ping(authorization: str = Header("")):
