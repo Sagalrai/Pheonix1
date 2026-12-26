@@ -3,3 +3,4 @@ uvicorn>=0.30
 PyJWT>=2.9
 python-dotenv>=1.0
 semgrep>=1.90
+cryptography>=44

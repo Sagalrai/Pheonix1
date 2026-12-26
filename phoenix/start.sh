@@ -55,7 +55,7 @@ backend_pid=$!
   export HOST=127.0.0.1
   export NEXT_PUBLIC_API_URL=http://localhost:8000
   export NEXT_TELEMETRY_DISABLED=1
-  exec env -u GEMINI_API_KEY -u PHOENIX_JWT_SECRET -u PHOENIX_ADMIN_KEY -u PHOENIX_AGENT_TOKEN npm run dev
+  exec env -u GEMINI_API_KEY -u PHOENIX_JWT_SECRET -u PHOENIX_ADMIN_KEY -u PHOENIX_AGENT_TOKEN npm run dev:3001
 ) &
 dashboard_pid=$!
 

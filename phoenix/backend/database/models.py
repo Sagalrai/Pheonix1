@@ -78,6 +78,111 @@ def init():
              disconnected_at REAL,
              UNIQUE(project, agent_id),
              FOREIGN KEY(project) REFERENCES projects(id) ON DELETE CASCADE)""")
+    query("""CREATE TABLE IF NOT EXISTS runtime_events(
+             id INTEGER PRIMARY KEY,
+             project TEXT NOT NULL,
+             ts REAL NOT NULL,
+             event_id TEXT NOT NULL DEFAULT '',
+             event_type TEXT NOT NULL DEFAULT 'application',
+             source TEXT NOT NULL,
+             category TEXT NOT NULL,
+             severity TEXT NOT NULL,
+             message TEXT NOT NULL,
+             details TEXT NOT NULL DEFAULT '',
+             rule TEXT,
+             finding_id INTEGER,
+             FOREIGN KEY(project) REFERENCES projects(id) ON DELETE CASCADE)""")
+    runtime_event_columns = {c["name"] for c in query("PRAGMA table_info(runtime_events)")}
+    if "event_id" not in runtime_event_columns:
+        query("ALTER TABLE runtime_events ADD COLUMN event_id TEXT NOT NULL DEFAULT ''")
+    if "event_type" not in runtime_event_columns:
+        query("ALTER TABLE runtime_events ADD COLUMN event_type TEXT NOT NULL DEFAULT 'application'")
+    if "finding_id" not in runtime_event_columns:
+        query("ALTER TABLE runtime_events ADD COLUMN finding_id INTEGER")
+    query(
+        """CREATE UNIQUE INDEX IF NOT EXISTS runtime_events_project_event_id
+           ON runtime_events(project,event_id) WHERE event_id!=''"""
+    )
+    query("CREATE INDEX IF NOT EXISTS runtime_events_project_id ON runtime_events(project,id DESC)")
+    query("""CREATE TABLE IF NOT EXISTS runtime_findings(
+             id INTEGER PRIMARY KEY,
+             project TEXT NOT NULL,
+             fingerprint TEXT NOT NULL,
+             title TEXT NOT NULL,
+             severity TEXT NOT NULL,
+             confidence TEXT NOT NULL,
+             analysis_type TEXT NOT NULL DEFAULT 'heuristic',
+             rule TEXT NOT NULL,
+             route TEXT NOT NULL DEFAULT '',
+             event_ids TEXT NOT NULL DEFAULT '[]',
+             first_seen REAL NOT NULL,
+             last_seen REAL NOT NULL,
+             observation_count INTEGER NOT NULL DEFAULT 0,
+             explanation TEXT NOT NULL,
+             remediation TEXT NOT NULL,
+             status TEXT NOT NULL DEFAULT 'open'
+                 CHECK(status IN ('open','investigating','resolved','accepted_risk')),
+             simulated INTEGER NOT NULL DEFAULT 0,
+             scenario_id TEXT NOT NULL DEFAULT '',
+             created_at REAL NOT NULL,
+             updated_at REAL NOT NULL,
+             UNIQUE(project,fingerprint),
+             FOREIGN KEY(project) REFERENCES projects(id) ON DELETE CASCADE)""")
+    query("CREATE INDEX IF NOT EXISTS runtime_findings_project_status ON runtime_findings(project,status,last_seen DESC)")
+    query("""CREATE TABLE IF NOT EXISTS source_connections(
+             project TEXT PRIMARY KEY,
+             provider TEXT NOT NULL,
+             repository TEXT NOT NULL DEFAULT '',
+             branch TEXT NOT NULL DEFAULT '',
+             source_path TEXT NOT NULL DEFAULT '',
+             status TEXT NOT NULL DEFAULT 'disconnected',
+             credential_ciphertext TEXT NOT NULL DEFAULT '',
+             last_scan_at REAL,
+             last_scan_status TEXT NOT NULL DEFAULT 'not_started',
+             source_revision TEXT NOT NULL DEFAULT '',
+             error_message TEXT NOT NULL DEFAULT '',
+             updated_at REAL NOT NULL,
+             FOREIGN KEY(project) REFERENCES projects(id) ON DELETE CASCADE)""")
+    query("""CREATE TABLE IF NOT EXISTS blind_spots(
+             id INTEGER PRIMARY KEY,
+             project TEXT NOT NULL,
+             unique_id TEXT NOT NULL,
+             category TEXT NOT NULL,
+             severity TEXT NOT NULL,
+             title TEXT NOT NULL,
+             explanation TEXT NOT NULL,
+             evidence TEXT NOT NULL DEFAULT '',
+             detection_rule TEXT NOT NULL,
+             first_detected_at REAL NOT NULL,
+             last_evaluated_at REAL NOT NULL,
+             last_successful_at REAL,
+             status TEXT NOT NULL DEFAULT 'Open',
+             accepted_reason TEXT NOT NULL DEFAULT '',
+             accepted_by TEXT NOT NULL DEFAULT '',
+             accepted_at REAL,
+             resolved_at REAL,
+             FOREIGN KEY(project) REFERENCES projects(id) ON DELETE CASCADE,
+             UNIQUE(project,unique_id))""")
+    query("CREATE INDEX IF NOT EXISTS blind_spots_project_status ON blind_spots(project,status)")
+    query("""CREATE TABLE IF NOT EXISTS blind_spot_history(
+             id INTEGER PRIMARY KEY,
+             blind_spot_id INTEGER NOT NULL,
+             project TEXT NOT NULL,
+             action TEXT NOT NULL,
+             actor TEXT NOT NULL,
+             reason TEXT NOT NULL DEFAULT '',
+             ts REAL NOT NULL,
+             details TEXT NOT NULL DEFAULT '',
+             FOREIGN KEY(blind_spot_id) REFERENCES blind_spots(id) ON DELETE CASCADE,
+             FOREIGN KEY(project) REFERENCES projects(id) ON DELETE CASCADE)""")
+    query(
+        """INSERT OR IGNORE INTO source_connections(
+               project,provider,repository,branch,source_path,status,updated_at
+           )
+           SELECT id,'local','','',target_path,'connected',created_at
+           FROM projects
+           WHERE target_path!='' AND target_path NOT LIKE 'unavailable:%'"""
+    )
 
     columns = {c["name"] for c in query("PRAGMA table_info(findings)")}
     migrations = {
@@ -96,6 +201,7 @@ def init():
         "error_message": "TEXT",
         "retryable": "INTEGER NOT NULL DEFAULT 0",
         "line_end": "INTEGER",
+        "detection_source": "TEXT NOT NULL DEFAULT 'Semgrep'",
         "confidence": "TEXT NOT NULL DEFAULT 'low'",
         "finding_status": "TEXT NOT NULL DEFAULT 'potential'",
         "rule_id": "TEXT",
@@ -109,6 +215,7 @@ def init():
         "remaining_risks": "TEXT NOT NULL DEFAULT ''",
         "attack_scenario": "TEXT NOT NULL DEFAULT ''",
         "test_steps": "TEXT NOT NULL DEFAULT ''",
+        "source_revision": "TEXT NOT NULL DEFAULT ''",
     }
     for name, definition in migrations.items():
         if name not in columns:
@@ -123,15 +230,47 @@ def init():
     project_columns = {c["name"] for c in query("PRAGMA table_info(projects)")}
     if "gemini_enabled" not in project_columns:
         query("ALTER TABLE projects ADD COLUMN gemini_enabled INTEGER NOT NULL DEFAULT 0")
+    query("UPDATE projects SET gemini_enabled=0 WHERE gemini_enabled!=0")
+    source_columns = {c["name"] for c in query("PRAGMA table_info(source_connections)")}
+    if "last_scan_status" not in source_columns:
+        query("ALTER TABLE source_connections ADD COLUMN last_scan_status TEXT NOT NULL DEFAULT 'not_started'")
+    if "source_revision" not in source_columns:
+        query("ALTER TABLE source_connections ADD COLUMN source_revision TEXT NOT NULL DEFAULT ''")
     project_migrations = {
         "website_url": "TEXT NOT NULL DEFAULT ''",
         "owner_id": "TEXT NOT NULL DEFAULT 'admin'",
         "connection_status": "TEXT NOT NULL DEFAULT 'pending'",
         "last_heartbeat_at": "REAL",
+        "runtime_status": "TEXT NOT NULL DEFAULT 'pending'",
+        "runtime_last_heartbeat_at": "REAL",
+        "runtime_last_event_at": "REAL",
+        "runtime_connection_attempt_at": "REAL",
+        "runtime_backend_url": "TEXT NOT NULL DEFAULT ''",
+        "runtime_provider": "TEXT NOT NULL DEFAULT ''",
     }
+    had_runtime_status = "runtime_status" in project_columns
     for name, definition in project_migrations.items():
         if name not in project_columns:
             query(f"ALTER TABLE projects ADD COLUMN {name} {definition}")
+    if not had_runtime_status:
+        query(
+            """UPDATE projects SET runtime_status=connection_status,
+                   runtime_last_heartbeat_at=last_heartbeat_at,
+                   runtime_backend_url=website_url"""
+        )
+    query(
+        """UPDATE projects SET runtime_status='disconnected'
+           WHERE runtime_status NOT IN
+             ('pending','connecting','connected','partially_connected','disconnected',
+              'authentication_failed','error','revoked')"""
+    )
+    query(
+        """INSERT OR IGNORE INTO source_connections(
+               project,provider,repository,branch,source_path,status,updated_at
+           )
+           SELECT id,'local','','',target_path,'connected',created_at
+           FROM projects WHERE target_path!='' AND target_path NOT LIKE 'unavailable:%'"""
+    )
     attempt_columns = {
         column["name"] for column in query("PRAGMA table_info(workflow_attempts)")
     }

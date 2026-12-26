@@ -8,7 +8,7 @@ from collections import defaultdict
 from urllib.parse import urlparse
 import jwt
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
@@ -17,6 +17,7 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from analysis.findings import investigate, retry_repair
 from analysis.playbook import enrich
+from analysis.coverage import get_coverage
 from monitoring.log_analyzer import describe
 from repair.ai_engine import GeminiRequestError
 from repair.patch_generator import assess
@@ -27,6 +28,24 @@ from project_registry import ensure_default_project, project_id, project_target,
 from repair.patch_generator import sha
 from verification.test_runner import StageResult, VerificationReport, verify_stages
 from connection_tokens import generate_project_token, hash_project_token
+from source_control import (
+    SourceConnectionError,
+    branches as github_branches,
+    decrypt_token,
+    encrypt_token,
+    extract_repository,
+    github_revision,
+    local_revision,
+    repositories as github_repositories,
+    source_root,
+    valid_source_path,
+)
+from monitoring.runtime import RuntimeEvent, redact
+from blind_spots import (
+    accept_blind_spot,
+    evaluate_project,
+    list_blind_spots,
+)
 
 if __name__ == "__main__" and sys.argv[1:2] == ["token"]:
     project = sys.argv[2] if len(sys.argv) == 3 else "demo"
@@ -60,7 +79,13 @@ for key, minimum in (("PHOENIX_ADMIN_KEY", 16),):
 init()
 ensure_default_project()
 app = FastAPI(title="Phoenix")
-app.add_middleware(CORSMiddleware, allow_origins=[os.getenv("DASHBOARD_ORIGIN", "http://localhost:3001")],
+app.add_middleware(CORSMiddleware, allow_origins=[
+    os.getenv("DASHBOARD_ORIGIN", "http://localhost:3001"),
+    "http://127.0.0.1:3001",
+    "http://localhost:3001",
+    "http://127.0.0.1:3002",
+    "http://localhost:3002",
+],
                    allow_methods=["GET", "POST", "DELETE"], allow_headers=["content-type", "x-admin-key"])
 
 RATE_WINDOWS = defaultdict(list)
@@ -74,9 +99,9 @@ async def safety_limits(request, call_next):
                 return JSONResponse({"detail": "Request is too large"}, status_code=413)
         except ValueError:
             return JSONResponse({"detail": "Invalid request size"}, status_code=400)
-    if request.url.path.startswith("/agent/") or request.url.path.startswith("/events"):
+    if request.url.path.startswith("/agent/") or request.url.path.startswith("/events") or request.url.path.startswith("/runtime/events"):
         now = time.time()
-        source = request.headers.get("x-forwarded-for", request.client.host if request.client else "unknown").split(",")[0].strip()
+        source = request.client.host if request.client else "unknown"
         key = (source, request.url.path)
         recent = [stamp for stamp in RATE_WINDOWS[key] if now - stamp < 60]
         if len(recent) >= 60:
@@ -86,6 +111,7 @@ async def safety_limits(request, call_next):
     return await call_next(request)
 
 app.include_router(router)
+RUNTIME_HEARTBEAT_TTL = 45
 BACKUP_ROOT = Path(os.getenv("PHOENIX_BACKUP_DIR", Path(__file__).resolve().parent / ".phoenix-backups")).resolve()
 PATCHABLE_DIRECTORIES = {"lib", "src", "app", "routes", "controllers", "server"}
 PATCHABLE_SUFFIXES = {".js", ".mjs", ".cjs"}
@@ -99,10 +125,35 @@ class ProjectInput(BaseModel):
 class ProjectGeminiInput(BaseModel):
     allow_gemini: bool
 
+class RuntimeConnectionInput(BaseModel):
+    backend_url: str = Field(min_length=8, max_length=2048)
+    provider: str = Field(default="render", pattern="^(render|other)$")
+
+class GitHubCredentialInput(BaseModel):
+    github_token: str = Field(min_length=20, max_length=1024)
+
+class GitHubSourceInput(GitHubCredentialInput):
+    repository: str = Field(min_length=3, max_length=300)
+    branch: str = Field(min_length=1, max_length=200)
+
+class LocalSourceInput(BaseModel):
+    source_path: str = Field(min_length=1, max_length=4096)
+
+class AcceptBlindSpotInput(BaseModel):
+    reason: str = Field(min_length=3, max_length=1000)
+
+class RuntimeFindingStatusInput(BaseModel):
+    status: str = Field(pattern="^(open|investigating|resolved|accepted_risk)$")
+
 def admin(x_admin_key: str = Header("")):
     if not secrets.compare_digest(x_admin_key.encode(), os.environ["PHOENIX_ADMIN_KEY"].encode()):
         raise HTTPException(401, "Invalid admin key")
     return os.getenv("PHOENIX_ADMIN_ID", "admin")
+
+
+def ai_workflow_disabled():
+    raise HTTPException(410, "AI analysis and repair are disabled. Phoenix uses local Semgrep rules.")
+
 
 def project_owned_by(project: str, actor: str):
     rows = query("SELECT owner_id FROM projects WHERE id=?", (project,))
@@ -214,26 +265,110 @@ def health():
         "sandbox_ready": sandbox_ready(),
     }
 
+@app.get("/coverage", dependencies=[Depends(admin)])
+def detection_coverage():
+    return get_coverage()
+
+@app.get("/blind-spots")
+def blind_spots(
+    project: str | None = Query(default=None, max_length=80),
+    severity: str | None = Query(default=None, pattern="^(critical|high|medium|low)$"),
+    category: str | None = Query(default=None, pattern="^(runtime|source|assessment|deployment|freshness)$"),
+    status: str | None = Query(default=None, pattern="^(Open|Resolved|Accepted Risk)$"),
+    search: str | None = Query(default=None, max_length=200),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    actor: str = Depends(admin),
+):
+    if project:
+        project_owned_by(project, actor)
+        evaluate_project(project, actor)
+    else:
+        for row in query("SELECT id FROM projects WHERE owner_id=?", (actor,)):
+            evaluate_project(row["id"], actor)
+    owned_projects = {
+        row["id"] for row in query("SELECT id FROM projects WHERE owner_id=?", (actor,))
+    }
+    rows = list_blind_spots(
+        project=project,
+        severity=severity,
+        category=category,
+        status=status,
+        search=search,
+        limit=limit,
+        offset=offset,
+    )
+    return [row for row in rows if row["project"] in owned_projects]
+
+@app.post("/blind-spots/evaluate")
+def evaluate_blind_spots(actor: str = Depends(admin)):
+    count = 0
+    for row in query("SELECT id FROM projects WHERE owner_id=?", (actor,)):
+        evaluate_project(row["id"], actor)
+        count += 1
+    return {"ok": True, "projects_evaluated": count}
+
+@app.post("/blind-spots/{blind_spot_id}/accept")
+def accept_blind_spot_route(
+    blind_spot_id: int,
+    payload: AcceptBlindSpotInput,
+    project: str = Query(..., min_length=1, max_length=80),
+    actor: str = Depends(admin),
+):
+    project_owned_by(project, actor)
+    try:
+        result = accept_blind_spot(project, blind_spot_id, actor, payload.reason)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    if result is None:
+        raise HTTPException(404, "Blind spot not found")
+    return {"ok": True, "blind_spots": result}
+
+def runtime_status_is_stale(status, heartbeat_at, attempt_at, created_at):
+    now = time.time()
+    if status == "connected":
+        return heartbeat_at is None or now - heartbeat_at > RUNTIME_HEARTBEAT_TTL
+    if status in {"pending", "connecting"}:
+        started_at = attempt_at if attempt_at is not None else created_at
+        return started_at is not None and now - started_at > RUNTIME_HEARTBEAT_TTL
+    return False
+
 @app.get("/projects", dependencies=[Depends(admin)])
 def projects(actor: str = Depends(admin)):
     result = []
     for row in query(
         """SELECT id,name,target_path,created_at,gemini_enabled,website_url,
-                  owner_id,connection_status,last_heartbeat_at
+                  owner_id,runtime_status,runtime_last_heartbeat_at,
+                  runtime_connection_attempt_at,
+                  runtime_last_event_at,runtime_backend_url,runtime_provider
            FROM projects ORDER BY created_at,id"""
     ):
         if row["owner_id"] != actor:
             continue
-        status = row["connection_status"]
-        heartbeat = row["last_heartbeat_at"]
-        if status == "connected" and heartbeat and time.time() - heartbeat > 180:
+        status = row["runtime_status"]
+        heartbeat = row["runtime_last_heartbeat_at"]
+        if runtime_status_is_stale(
+            status, heartbeat, row["runtime_connection_attempt_at"], row["created_at"]
+        ):
             status = "disconnected"
             query(
-                "UPDATE projects SET connection_status='disconnected' WHERE id=?",
+                "UPDATE projects SET runtime_status='disconnected',connection_status='disconnected' WHERE id=?",
                 (row["id"],),
             )
-        if status == "active":
-            status = "pending"
+            query(
+                "UPDATE agents SET status='disconnected',disconnected_at=? "
+                "WHERE project=? AND status='connected'",
+                (time.time(), row["id"]),
+            )
+        source_rows = query(
+            """SELECT provider,repository,branch,source_path,status,last_scan_at,
+                      last_scan_status,source_revision,error_message
+               FROM source_connections WHERE project=?""",
+            (row["id"],),
+        )
+        source = source_rows[0] if source_rows else None
+        if source and source["provider"] == "local" and not Path(source["source_path"]).is_dir():
+            source = {**source, "status": "error", "error_message": "Source folder is unavailable."}
         try:
             project_target(row["id"])
             available = True
@@ -245,9 +380,26 @@ def projects(actor: str = Depends(admin)):
             "target_name": Path(row["target_path"]).name,
             "available": available,
             "website_url": row["website_url"],
-            "connection_status": status,
-            "last_heartbeat_at": row["last_heartbeat_at"],
-            "gemini_enabled": bool(row["gemini_enabled"]),
+            "runtime_status": status,
+            "runtime_provider": row["runtime_provider"],
+            "runtime_backend_url": row["runtime_backend_url"],
+            "runtime_last_heartbeat_at": row["runtime_last_heartbeat_at"],
+            "runtime_last_event_at": row["runtime_last_event_at"],
+            "source_connection": ({
+                "provider": source["provider"],
+                "repository": source["repository"],
+                "branch": source["branch"],
+                "status": source["status"],
+                "last_scan_at": source["last_scan_at"],
+                "last_scan_status": source["last_scan_status"],
+                "source_revision": source["source_revision"],
+                "error_message": source["error_message"],
+            } if source else {
+                "provider": "", "status": "not_connected", "repository": "", "branch": "",
+                "last_scan_at": None, "last_scan_status": "not_started",
+                "source_revision": "", "error_message": "",
+            }),
+            "gemini_enabled": False,
             "created_at": row["created_at"],
             "finding_count": query("SELECT COUNT(*) AS count FROM findings WHERE project=?", (row["id"],))[0]["count"],
             "event_count": query("SELECT COUNT(*) AS count FROM events WHERE project=?", (row["id"],))[0]["count"],
@@ -276,7 +428,7 @@ def create_project(payload: ProjectInput, actor: str = Depends(admin)):
                                     website_url,owner_id,connection_status)
                VALUES(?,?,?,?,?,?,?,?)""",
             (identifier, name, str(target) if target else f"unavailable:{identifier}", time.time(),
-             int(payload.allow_gemini), website_url, actor, "pending"),
+             0, website_url, actor, "pending"),
         )
     except sqlite3.IntegrityError:
         raise HTTPException(409, "A project with that target already exists") from None
@@ -286,6 +438,13 @@ def create_project(payload: ProjectInput, actor: str = Depends(admin)):
            VALUES(?,?,?,?,?)""",
         (identifier, issued.token_hash, issued.prefix, "active", time.time()),
     )
+    if target:
+        query(
+            """INSERT INTO source_connections(
+                   project,provider,source_path,status,updated_at
+               ) VALUES(?,?,?,?,?)""",
+            (identifier, "local", str(target), "connected", time.time()),
+        )
     log(identifier, f"Website project registered by {actor}")
     return {
         "id": identifier,
@@ -294,7 +453,18 @@ def create_project(payload: ProjectInput, actor: str = Depends(admin)):
         "available": bool(target),
         "website_url": website_url,
         "connection_status": "pending",
-        "gemini_enabled": payload.allow_gemini,
+        "runtime_status": "pending",
+        "source_connection": {
+            "provider": "local" if target else "",
+            "status": "connected" if target else "not_connected",
+            "repository": "",
+            "branch": "",
+            "last_scan_at": None,
+            "last_scan_status": "not_started",
+            "source_revision": "",
+            "error_message": "",
+        },
+        "gemini_enabled": False,
         "finding_count": 0,
         "event_count": 0,
         "connection_token": issued.plaintext,
@@ -303,20 +473,10 @@ def create_project(payload: ProjectInput, actor: str = Depends(admin)):
 
 @app.post("/projects/{project}/gemini")
 def set_project_gemini(project: str, payload: ProjectGeminiInput, actor: str = Depends(admin)):
-    project_owned_by(project, actor)
-    if not query("SELECT id FROM projects WHERE id=?", (project,)):
-        raise HTTPException(404, "Project not found")
-    query(
-        "UPDATE projects SET gemini_enabled=? WHERE id=?",
-        (int(payload.allow_gemini), project),
-    )
-    log(
-        project,
-        f"Gemini repair {'enabled' if payload.allow_gemini else 'disabled'} by {actor}",
-    )
-    return {"ok": True, "gemini_enabled": payload.allow_gemini}
+    ai_workflow_disabled()
 
 @app.post("/projects/{project}/connection/rotate")
+@app.post("/projects/{project}/runtime/rotate")
 def rotate_connection(project: str, actor: str = Depends(admin)):
     project_owned_by(project, actor)
     now = time.time()
@@ -341,8 +501,10 @@ def rotate_connection(project: str, actor: str = Depends(admin)):
             (token_id, project),
     )
     query(
-        "UPDATE projects SET connection_status='pending',last_heartbeat_at=NULL WHERE id=?",
-        (project,),
+        """UPDATE projects SET connection_status='pending',last_heartbeat_at=NULL,
+               runtime_status='pending',runtime_last_heartbeat_at=NULL,
+               runtime_connection_attempt_at=? WHERE id=?""",
+        (now, project),
     )
     query(
         "UPDATE agents SET status='disconnected',disconnected_at=? WHERE project=?",
@@ -356,6 +518,7 @@ def rotate_connection(project: str, actor: str = Depends(admin)):
     }
 
 @app.post("/projects/{project}/connection/disconnect")
+@app.post("/projects/{project}/runtime/disconnect")
 def disconnect_connection(project: str, actor: str = Depends(admin)):
     project_owned_by(project, actor)
     now = time.time()
@@ -364,7 +527,7 @@ def disconnect_connection(project: str, actor: str = Depends(admin)):
         (now, project),
     )
     query(
-        "UPDATE projects SET connection_status='revoked' WHERE id=?",
+        "UPDATE projects SET connection_status='revoked',runtime_status='revoked' WHERE id=?",
         (project,),
     )
     query(
@@ -372,7 +535,304 @@ def disconnect_connection(project: str, actor: str = Depends(admin)):
         (now, project),
     )
     log(project, f"Website connection revoked by {actor}")
-    return {"ok": True, "connection_status": "revoked"}
+    return {"ok": True, "runtime_status": "revoked"}
+
+@app.post("/projects/{project}/runtime/connection")
+def configure_runtime(project: str, payload: RuntimeConnectionInput, actor: str = Depends(admin)):
+    project_owned_by(project, actor)
+    parsed = urlparse(payload.backend_url.strip())
+    if parsed.scheme not in {"https", "http"} or not parsed.netloc or parsed.username or parsed.password:
+        raise HTTPException(400, "Enter a valid public backend URL without credentials.")
+    if parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise HTTPException(400, "Deployed backends must use HTTPS.")
+    query(
+        """UPDATE projects SET website_url=?,runtime_backend_url=?,runtime_provider=?,
+               runtime_status=CASE WHEN runtime_status='revoked' THEN 'pending' ELSE 'connecting' END,
+               connection_status=CASE WHEN connection_status='revoked' THEN 'pending' ELSE 'connecting' END,
+               runtime_connection_attempt_at=?
+           WHERE id=?""",
+        (payload.backend_url.strip().rstrip("/"), payload.backend_url.strip().rstrip("/"),
+         payload.provider, time.time(), project),
+    )
+    log(project, f"Runtime connection configured for {payload.provider}")
+    return {"ok": True, "runtime_status": "connecting", "provider": payload.provider}
+
+@app.get("/projects/{project}/runtime/events")
+def runtime_events(
+    project: str,
+    limit: int = Query(default=50, ge=1, le=100),
+    before_id: int | None = Query(default=None, ge=1),
+    category: str | None = Query(default=None, max_length=40),
+    severity: str | None = Query(default=None, max_length=20),
+    actor: str = Depends(admin),
+):
+    project_owned_by(project, actor)
+    clauses = ["project=?"]
+    values: list[object] = [project]
+    if before_id is not None:
+        clauses.append("id<?")
+        values.append(before_id)
+    if category:
+        clauses.append("category=?")
+        values.append(category)
+    if severity:
+        clauses.append("severity=?")
+        values.append(severity)
+    values.append(limit)
+    items = query(
+        f"""SELECT id,project AS project_id,event_id,event_type,ts,source,category,severity,message,details,rule,finding_id
+            FROM runtime_events WHERE {' AND '.join(clauses)}
+            ORDER BY id DESC LIMIT ?""",
+        tuple(values),
+    )
+    project_state = query(
+        """SELECT runtime_status,runtime_last_event_at,runtime_last_heartbeat_at,
+                  runtime_connection_attempt_at,created_at
+           FROM projects WHERE id=?""",
+        (project,),
+    )[0]
+    if runtime_status_is_stale(
+        project_state["runtime_status"],
+        project_state["runtime_last_heartbeat_at"],
+        project_state["runtime_connection_attempt_at"],
+        project_state["created_at"],
+    ):
+        project_state["runtime_status"] = "disconnected"
+        now = time.time()
+        query(
+            "UPDATE projects SET runtime_status='disconnected',connection_status='disconnected' WHERE id=?",
+            (project,),
+        )
+        query(
+            "UPDATE agents SET status='disconnected',disconnected_at=? "
+            "WHERE project=? AND status='connected'",
+            (now, project),
+        )
+    total_events = query(
+        "SELECT COUNT(*) AS count FROM runtime_events WHERE project=?",
+        (project,),
+    )[0]["count"]
+    return {
+        "events": items,
+        "next_before_id": items[-1]["id"] if len(items) == limit else None,
+        "total_events": total_events,
+        "runtime_status": project_state["runtime_status"],
+        "heartbeat_confirmed": project_state["runtime_last_heartbeat_at"] is not None,
+        "last_heartbeat_at": project_state["runtime_last_heartbeat_at"],
+        "log_events_received": project_state["runtime_last_event_at"] is not None,
+        "last_event_at": project_state["runtime_last_event_at"],
+    }
+
+@app.post("/projects/{project}/runtime/findings/{finding_id}/status")
+def update_runtime_finding_status(
+    project: str,
+    finding_id: int,
+    payload: RuntimeFindingStatusInput,
+    actor: str = Depends(admin),
+):
+    project_owned_by(project, actor)
+    rows = query(
+        "SELECT id,status FROM runtime_findings WHERE id=? AND project=?",
+        (finding_id, project),
+    )
+    if not rows:
+        raise HTTPException(404, "Runtime finding not found")
+    query(
+        "UPDATE runtime_findings SET status=?,updated_at=? WHERE id=? AND project=?",
+        (payload.status, time.time(), finding_id, project),
+    )
+    log(project, f"Runtime finding {finding_id} marked {payload.status} by {actor}")
+    return {"ok": True, "finding_id": finding_id, "status": payload.status}
+
+def scan_project_source(project: str, target: Path):
+    now = time.time()
+    query(
+        "UPDATE source_connections SET last_scan_status='running',error_message='',updated_at=? WHERE project=?",
+        (now, project),
+    )
+    try:
+        source = query(
+            """SELECT provider,repository,branch,source_path,credential_ciphertext
+               FROM source_connections WHERE project=?""",
+            (project,),
+        )
+        if source and source[0]["provider"] == "github":
+            credential = decrypt_token(source[0]["credential_ciphertext"])
+            revision = github_revision(
+                credential,
+                source[0]["repository"],
+                source[0]["branch"],
+            )
+            updated_target = extract_repository(
+                credential, source[0]["repository"], source[0]["branch"]
+            )
+            previous = Path(source[0]["source_path"]).resolve()
+            query(
+                """UPDATE source_connections SET source_path=?,source_revision=?,status='connected',updated_at=?
+                   WHERE project=?""",
+                (str(updated_target), revision, time.time(), project),
+            )
+            target = updated_target
+            if valid_source_path(previous) and previous.parent == source_root():
+                shutil.rmtree(previous)
+        elif source and source[0]["provider"] == "local":
+            revision = local_revision(target)
+            query(
+                "UPDATE source_connections SET source_revision=? WHERE project=?",
+                (revision, project),
+            )
+        investigate(project, target)
+        query(
+            """UPDATE source_connections SET last_scan_at=?,last_scan_status='passed',
+               status='connected',error_message=''
+               WHERE project=?""",
+            (time.time(), project),
+        )
+    except SourceConnectionError as exc:
+        query(
+            """UPDATE source_connections SET status='error',last_scan_status='failed',
+               error_message=?,updated_at=?
+               WHERE project=?""",
+            (str(exc)[:500], time.time(), project),
+        )
+        raise
+    except Exception as exc:
+        query(
+            """UPDATE source_connections SET status='error',last_scan_status='failed',
+               error_message=?,updated_at=?
+               WHERE project=?""",
+            (f"Source scan failed ({type(exc).__name__}).", time.time(), project),
+        )
+        raise
+
+@app.post("/projects/{project}/source/github/repositories")
+def list_github_repositories(project: str, payload: GitHubCredentialInput, actor: str = Depends(admin)):
+    project_owned_by(project, actor)
+    try:
+        result = github_repositories(payload.github_token)
+    except SourceConnectionError as exc:
+        raise HTTPException(401 if "denied access" in str(exc).lower() else 502, str(exc)) from None
+    return {"repositories": result}
+
+@app.post("/projects/{project}/source/github/branches")
+def list_github_branches(project: str, payload: GitHubSourceInput, actor: str = Depends(admin)):
+    project_owned_by(project, actor)
+    try:
+        result = github_branches(payload.github_token, payload.repository)
+    except SourceConnectionError as exc:
+        raise HTTPException(401 if "denied access" in str(exc).lower() else 502, str(exc)) from None
+    return {"branches": result}
+
+@app.post("/projects/{project}/source/github")
+def connect_github_source(project: str, payload: GitHubSourceInput, actor: str = Depends(admin)):
+    project_owned_by(project, actor)
+    now = time.time()
+    query(
+        """INSERT INTO source_connections(
+               project,provider,repository,branch,status,updated_at
+           ) VALUES(?,?,?,?,?,?)
+           ON CONFLICT(project) DO UPDATE SET provider='github',repository=excluded.repository,
+               branch=excluded.branch,status='connecting',error_message='',updated_at=excluded.updated_at""",
+        (project, "github", payload.repository, payload.branch, "connecting", now),
+    )
+    extracted = None
+    try:
+        choices = github_repositories(payload.github_token)
+        if not any(item["full_name"] == payload.repository for item in choices):
+            raise SourceConnectionError("That repository is not available to this GitHub credential.")
+        if payload.branch not in github_branches(payload.github_token, payload.repository):
+            raise SourceConnectionError("That branch is not available in the selected repository.")
+        revision = github_revision(payload.github_token, payload.repository, payload.branch)
+        extracted = extract_repository(payload.github_token, payload.repository, payload.branch)
+        ciphertext = encrypt_token(payload.github_token)
+    except SourceConnectionError as exc:
+        failed_status = "authentication_failed" if "credential" in str(exc).lower() or "denied" in str(exc).lower() else "error"
+        query(
+            "UPDATE source_connections SET status=?,error_message=?,updated_at=? WHERE project=?",
+            (failed_status, str(exc), time.time(), project),
+        )
+        raise HTTPException(401 if failed_status == "authentication_failed" else 502, str(exc)) from None
+    old = query(
+        "SELECT source_path,provider FROM source_connections WHERE project=?",
+        (project,),
+    )
+    query(
+        """UPDATE source_connections SET provider='github',repository=?,branch=?,source_path=?,
+               source_revision=?,credential_ciphertext=?,status='connected',error_message='',updated_at=?
+           WHERE project=?""",
+        (payload.repository, payload.branch, str(extracted), revision,
+         ciphertext, time.time(), project),
+    )
+    query("UPDATE projects SET target_path=? WHERE id=?", (f"unavailable:{project}", project))
+    if old and old[0]["provider"] == "github":
+        old_path = Path(old[0]["source_path"]).resolve()
+        if valid_source_path(old_path) and old_path.parent == source_root():
+            shutil.rmtree(old_path)
+    log(project, f"GitHub source connected: {payload.repository}@{payload.branch}")
+    return {"ok": True, "source_status": "connected", "repository": payload.repository, "branch": payload.branch}
+
+@app.post("/projects/{project}/source/local")
+def connect_local_source(project: str, payload: LocalSourceInput, actor: str = Depends(admin)):
+    project_owned_by(project, actor)
+    target = validate_target_path(payload.source_path)
+    now = time.time()
+    prior = query("SELECT provider,source_path FROM source_connections WHERE project=?", (project,))
+    revision = local_revision(target)
+    query(
+        """INSERT INTO source_connections(
+               project,provider,repository,branch,source_path,status,source_revision,updated_at
+           ) VALUES(?,?,?,?,?,?,?,?)
+           ON CONFLICT(project) DO UPDATE SET provider='local',repository='',branch='',
+               source_path=excluded.source_path,status='connected',credential_ciphertext='',
+              source_revision=excluded.source_revision,
+               error_message='',updated_at=excluded.updated_at""",
+        (project, "local", "", "", str(target), "connected", revision, now),
+    )
+    query("UPDATE projects SET target_path=? WHERE id=?", (str(target), project))
+    if prior and prior[0]["provider"] == "github":
+        old_path = Path(prior[0]["source_path"]).resolve()
+        if valid_source_path(old_path) and old_path.parent == source_root():
+            shutil.rmtree(old_path)
+    log(project, "Local source folder connected")
+    return {"ok": True, "source_status": "connected", "provider": "local"}
+
+@app.post("/projects/{project}/source/rescan", status_code=202)
+def rescan_source(project: str, tasks: BackgroundTasks, actor: str = Depends(admin)):
+    project_owned_by(project, actor)
+    source = query(
+        "SELECT status,source_path FROM source_connections WHERE project=?",
+        (project,),
+    )
+    if not source or source[0]["status"] != "connected":
+        raise HTTPException(409, "Connect a source folder or GitHub repository before scanning.")
+    target = project_target(project)
+    query(
+        "UPDATE source_connections SET status='connecting',error_message='',updated_at=? WHERE project=?",
+        (time.time(), project),
+    )
+    tasks.add_task(scan_project_source, project, target)
+    log(project, f"Source scan requested by {actor}")
+    return {"ok": True, "status": "queued"}
+
+@app.post("/projects/{project}/source/disconnect")
+def disconnect_source(project: str, actor: str = Depends(admin)):
+    project_owned_by(project, actor)
+    prior = query(
+        "SELECT provider,source_path FROM source_connections WHERE project=?",
+        (project,),
+    )
+    if prior and prior[0]["provider"] == "github":
+        old_path = Path(prior[0]["source_path"]).resolve()
+        if valid_source_path(old_path) and old_path.parent == source_root():
+            shutil.rmtree(old_path)
+    query(
+        """UPDATE source_connections SET status='disconnected',credential_ciphertext='',
+               source_path='',error_message='',updated_at=? WHERE project=?""",
+        (time.time(), project),
+    )
+    query("UPDATE projects SET target_path=? WHERE id=?", (f"unavailable:{project}", project))
+    log(project, f"Source connection disconnected by {actor}")
+    return {"ok": True, "source_status": "disconnected"}
 
 @app.post("/projects/{project}/scan", status_code=202)
 def start_scan(project: str, tasks: BackgroundTasks, actor: str = Depends(admin)):
@@ -393,16 +853,38 @@ def state(project: str, actor: str = Depends(admin)):
             "SELECT rule,COUNT(*) AS count FROM events WHERE project=? AND rule IS NOT NULL AND ts>? GROUP BY rule",
             (project, time.time() - 7 * 86400))
     }
+    runtime_findings = query(
+        """SELECT id,project,title,severity,confidence,analysis_type,rule,route,event_ids,
+                  first_seen,last_seen,observation_count,explanation,remediation,status,
+                  simulated,scenario_id
+           FROM runtime_findings WHERE project=? ORDER BY last_seen DESC,id DESC""",
+        (project,),
+    )
+    for finding in runtime_findings:
+        event_ids = json.loads(finding["event_ids"])
+        finding["event_ids"] = event_ids
+        if event_ids:
+            placeholders = ",".join("?" for _ in event_ids)
+            finding["events"] = query(
+                f"""SELECT id,event_id,event_type,ts,source,category,severity,message,details,rule
+                    FROM runtime_events WHERE project=? AND id IN ({placeholders})
+                    ORDER BY ts,id""",
+                (project, *event_ids),
+            )
+        else:
+            finding["events"] = []
     return {
         "events": [{**json.loads(e["data"]), "id": e["id"], "ts": e["ts"], "rule": e["rule"],
                     "advice": describe(e["rule"]) if e["rule"] else None} for e in events],
+        "runtime_findings": runtime_findings,
         "findings": [enrich(row, observed) for row in query(
             """SELECT id,ts,file,line,line_end,message,status,diff,logs,original,patched,
                       decision_by,decision_at,applied_at,application_status,severity,category,
-                      repair_status,validation_status,docker_status,semgrep_status,
+                      repair_status,validation_status,docker_status,semgrep_status,detection_source,
                       error_stage,error_message,retryable,confidence,finding_status,
                       rule_id,evidence,root_cause,impact,recommended_fix,security_property,
-                      repair_explanation,remaining_risks,fingerprint,attack_scenario,test_steps
+                      repair_explanation,remaining_risks,fingerprint,attack_scenario,test_steps,
+                      source_revision
                FROM findings WHERE project=? ORDER BY id DESC""",
             (project,),
         )],
@@ -429,28 +911,7 @@ def one_finding(project: str, fid: int):
 
 @app.post("/projects/{project}/findings/{fid}/analyze")
 def analyze_finding(project: str, fid: int, actor: str = Depends(admin)):
-    """Asks Gemini how this issue could be attacked. Changes no code."""
-    project_owned_by(project, actor)
-    finding = one_finding(project, fid)
-    if not query("SELECT id FROM projects WHERE id=? AND gemini_enabled=1", (project,)):
-        raise HTTPException(409, "Turn on AI help for this project first.")
-    path = target_file(finding["file"], project)
-    try:
-        result = assess(path, finding)
-    except GeminiRequestError as exc:
-        raise HTTPException(502, str(exc)) from None
-    except (OSError, UnicodeDecodeError):
-        raise HTTPException(409, "Phoenix could not read that file.") from None
-    query(
-        """UPDATE findings SET finding_status=CASE WHEN status='detected' THEN ? ELSE finding_status END,
-               confidence=?,root_cause=?,impact=?,recommended_fix=?,attack_scenario=?,test_steps=?
-           WHERE id=? AND project=?""",
-        (result["assessment"].lower().replace(" ", "_"), result["confidence"], result["root_cause"],
-         result["impact"], result["smallest_fix"], result.get("attack_scenario", ""),
-         result.get("test_steps", ""), fid, project),
-    )
-    log(project, f"AI attack review requested by {actor} for issue {fid}")
-    return {"ok": True}
+    ai_workflow_disabled()
 
 @app.post("/projects/{project}/findings/{fid}/ignore")
 def ignore_finding(project: str, fid: int, actor: str = Depends(admin)):
@@ -480,8 +941,8 @@ def delete_project(project: str, actor: str = Depends(admin)):
     project_owned_by(project, actor)
     if project == "demo":
         raise HTTPException(409, "The sample project cannot be removed.")
-    for table in ("events", "findings", "timeline", "workflow_attempts", "repair_proposals",
-                  "agents", "connection_tokens"):
+    for table in ("events", "runtime_events", "runtime_findings", "findings", "timeline",
+                  "workflow_attempts", "repair_proposals", "agents", "connection_tokens"):
         query(f"DELETE FROM {table} WHERE project=?", (project,))
     query("DELETE FROM projects WHERE id=?", (project,))
     return {"ok": True}
@@ -493,80 +954,11 @@ def retry_finding_repair(
     tasks: BackgroundTasks,
     actor: str = Depends(admin),
 ):
-    project_owned_by(project, actor)
-    rows = query(
-        """SELECT f.id,f.status,f.repair_status,p.gemini_enabled
-           FROM findings f JOIN projects p ON p.id=f.project
-           WHERE f.id=? AND f.project=?""",
-        (fid, project),
-    )
-    if not rows:
-        raise HTTPException(404, "Security issue not found")
-    finding = rows[0]
-    if not finding["gemini_enabled"]:
-        raise HTTPException(409, "Turn on Gemini for this project before asking for a fix.")
-    if finding["status"] != "detected" or finding["repair_status"] != "failed":
-        raise HTTPException(409, "This security issue is not ready for another fix suggestion.")
-    latest = query(
-        """SELECT stage,result,retryable,retry_after_at FROM workflow_attempts
-           WHERE project=? AND finding_id=? ORDER BY id DESC LIMIT 1""",
-        (project, fid),
-    )
-    if not latest or not latest[0]["retryable"]:
-        raise HTTPException(409, "Phoenix cannot retry this step. Review its details first.")
-    if latest[0]["stage"] not in {"repair_generation", "patch_validation"}:
-        raise HTTPException(409, "This step cannot be retried as a new fix suggestion.")
-    retry_after_at = latest[0]["retry_after_at"]
-    if retry_after_at and retry_after_at > time.time():
-        wait_seconds = int(retry_after_at - time.time() + 0.999)
-        raise HTTPException(
-            429,
-            f"Gemini asked Phoenix to wait {wait_seconds} more seconds before trying again.",
-            headers={"Retry-After": str(wait_seconds)},
-        )
-    target = project_target(project)
-    if not transition_finding(
-        project,
-        fid,
-        "detected",
-        "repairing",
-        repair_status="generating",
-        error_stage=None,
-        error_message=None,
-        retryable=0,
-    ):
-        raise HTTPException(409, "This security issue is already being handled.")
-    record_attempt(
-        project,
-        fid,
-        "repair_generation",
-        "queued",
-        f"{actor} asked Phoenix to try a new fix suggestion.",
-        "Phoenix will keep the existing security issue and add the new attempt to its history.",
-    )
-    tasks.add_task(retry_repair, project, target, fid)
-    return {"ok": True, "status": "queued", "message": "Phoenix is trying again."}
+    ai_workflow_disabled()
 
 @app.post("/projects/{project}/findings/{fid}/approve")
 def approve(project: str, fid: int, actor: str = Depends(admin)):
-    project_owned_by(project, actor)
-    decision_at = time.time()
-    if not transition_finding(
-        project, fid, "awaiting_approval", "applying",
-        decision_by=actor, decision_at=decision_at, application_status="applying",
-    ):
-        rows = query("SELECT status FROM findings WHERE id=? AND project=?", (fid, project))
-        if not rows:
-            raise HTTPException(404, "Security issue not found")
-        record_attempt(
-            project,
-            fid,
-            "approval",
-            "failed",
-            "This fix is not waiting for your approval.",
-            f"Current issue status: {rows[0]['status']}.",
-        )
-        raise HTTPException(409, "This fix is not waiting for your approval.")
+    ai_workflow_disabled()
 
     record_attempt(
         project,

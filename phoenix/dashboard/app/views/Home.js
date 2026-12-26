@@ -1,68 +1,109 @@
-import { downloadReport, isOpen, plural, when } from '../lib';
-import { Empty, IssueRow } from '../ui';
+import { isOpen, SEVERITY, when } from '../lib';
+import { Empty, Severity } from '../ui';
+import BlindSpots from './BlindSpots';
 
-export default function Home({ projects, findings, events, health, busy, act, openIssue, go }) {
-  const open = findings.filter(isOpen).sort((a, b) => b.priority - a.priority);
-  const urgent = open.filter((f) => f.severity === 'critical' || f.severity === 'high');
-  const ready = open.filter((f) => f.status === 'awaiting_approval');
-  const attacks = events.filter((e) => e.rule).slice(0, 4);
-  const scanned = projects.some((p) => p.lastScan);
-  const missing = health && [
-    !health.semgrep_installed && 'the scanner is not installed, so scans will fail',
-    !health.docker_available ? 'Docker is not running, so fixes cannot be tested' : !health.sandbox_ready && 'the test sandbox image is not built',
-    !health.gemini_configured && 'no Gemini key is set, so AI reviews and fixes are off',
-  ].filter(Boolean);
+const LEVELS = ['critical', 'high', 'medium', 'low'];
+const connectionLabel = (value) => ({
+  connected: 'Connected',
+  connecting: 'Connecting',
+  pending: 'Pending',
+  revoked: 'Revoked',
+  disconnected: 'Disconnected',
+  authentication_failed: 'Auth failed',
+  error: 'Error',
+  not_connected: 'Not connected',
+}[value] || value || 'Not connected');
 
-  let headline = 'No open security issues.';
-  if (!scanned) headline = 'Run your first scan.';
-  else if (urgent.length) headline = `${plural(urgent.length, 'serious issue')} to fix.`;
-  else if (open.length) headline = `${plural(open.length, 'smaller issue')} to look at.`;
+export default function Home({ projects, findings, events, blindSpots, busy, act, openIssue, go }) {
+  const open = findings.filter(isOpen);
+  const counts = Object.fromEntries(LEVELS.map((level) => [level, open.filter((item) => item.severity === level).length]));
+  const recent = events.filter((event) => event.rule).slice(0, 6);
+  const total = open.length;
+  const lastScan = Math.max(0, ...projects.map((project) => project.lastScan || 0));
 
   return (
     <>
-      <section className="summary">
-        <div>
-          <h1>{headline}</h1>
-          <p className="muted">
-            {ready.length > 0 ? `${plural(ready.length, 'tested fix')} waiting for your approval. ` : ''}
-            {plural(projects.length, 'project')}, last scan {when(Math.max(0, ...projects.map((p) => p.lastScan || 0)))}.
-          </p>
-        </div>
-        <div className="actions">
-          <button className="btn" disabled={!open.length} onClick={() => downloadReport(findings)}>Download report</button>
-          <button className="btn primary" disabled={busy || !projects.length}
-            onClick={() => act(async (api) => {
-              for (const p of projects.filter((x) => x.available)) await api(`/projects/${p.id}/scan`, { method: 'POST' });
-            }, 'Scan started. Results appear here in a moment.')}>Scan all projects</button>
-        </div>
+      <section className="page-heading overview-heading">
+        <div><h1>Overview</h1><p>{projects.length} projects <span className="separator">/</span> Last scan {when(lastScan)}</p></div>
+        <button className="btn primary" disabled={busy || !projects.some((project) => project.available)}
+          onClick={() => act(async (api) => {
+            for (const project of projects.filter((item) => item.available)) {
+              await api(`/projects/${project.id}/scan`, { method: 'POST' });
+            }
+          }, 'Scan started.')}>Scan projects</button>
       </section>
 
-      {missing?.length > 0 && (
-        <p className="notice">Setup is incomplete: {missing.join('; ')}. <button className="link" onClick={() => go('Setup')}>Open setup</button></p>
+      <section className="metric-strip" aria-label="Open finding counts">
+        <div className="metric-total"><span>Open findings</span><strong>{total}</strong></div>
+        {LEVELS.map((level) => (
+          <div className={`metric metric-${level}`} key={level}>
+            <span className="metric-label"><i className={`severity-dot ${level}`} />{SEVERITY[level]}</span>
+            <strong>{counts[level]}</strong>
+          </div>
+        ))}
+      </section>
+
+      {total > 0 && (
+        <div className="severity-bar" aria-label="Severity distribution">
+          {LEVELS.map((level) => counts[level] > 0 && (
+            <span key={level} className={`severity-segment ${level}`} style={{ width: `${(counts[level] / total) * 100}%` }} title={`${SEVERITY[level]}: ${counts[level]}`} />
+          ))}
+        </div>
       )}
 
-      <div className="columns">
-        <section>
-          <h2>Fix these first</h2>
-          {open.length === 0
-            ? <Empty title="Nothing to fix">{scanned ? 'Scan again after you change your code.' : 'Press Scan all projects to check your code.'}</Empty>
-            : <div className="list">{open.slice(0, 5).map((f) => <IssueRow key={`${f.project_id}-${f.id}`} finding={f} onOpen={openIssue} />)}</div>}
-          {open.length > 5 && <button className="link" onClick={() => go('Issues')}>Show all {open.length} issues</button>}
+      <BlindSpots blindSpots={blindSpots} busy={busy} act={act} />
+
+      <div className="overview-grid">
+        <section className="section-block">
+          <div className="section-title"><h2>Recent alerts</h2><button className="link" onClick={() => go('Log Inspection')}>Open logs</button></div>
+          {recent.length === 0 ? <Empty title="No alerts">No flagged activity received.</Empty> : (
+            <div className="data-list">
+              {recent.map((event) => (
+                <button className="alert-row" key={`${event.project_id}-${event.id}`} onClick={() => go('Log Inspection')}>
+                  <span className={`severity-dot ${(event.advice?.severity || 'medium')}`} />
+                  <span className="alert-primary"><strong>{event.rule}</strong><small>{event.project_name} · {event.username || event.ip}</small></span>
+                  <time>{when(event.ts)}</time>
+                </button>
+              ))}
+            </div>
+          )}
         </section>
-        <section>
-          <h2>Recent attack attempts</h2>
-          {attacks.length === 0
-            ? <Empty title="None seen">Attempts appear here when a connected app reports them.</Empty>
-            : <ul className="list">{attacks.map((e) => (
-              <li className="item" key={`${e.project_id}-${e.id}`}>
-                <strong>{e.rule}</strong>
-                <span>{e.advice.meaning}</span>
-                <span className="muted">{e.project_name}, {when(e.ts)}</span>
-              </li>
-            ))}</ul>}
-          {attacks.length > 0 && <button className="link" onClick={() => go('Attacks')}>See all attempts</button>}
+
+        <section className="section-block">
+          <div className="section-title"><h2>Connections</h2><button className="link" onClick={() => go('Connections')}>Manage</button></div>
+          {projects.length === 0 ? <Empty title="No projects">Connect software to begin.</Empty> : (
+            <div className="data-list">
+              {projects.map((project) => (
+                <div className="project-row" key={project.id}>
+                  <div className="project-row-name"><strong>{project.name}</strong><small>Last scan {when(project.lastScan)}</small></div>
+                  <div className="connection-pair">
+                    <span><i className={`status-dot ${project.runtime_status === 'connected' ? 'healthy' : 'idle'}`} />Runtime {connectionLabel(project.runtime_status)}</span>
+                    <span><i className={`status-dot ${project.source_connection?.status === 'connected' ? 'healthy' : 'idle'}`} />Source {connectionLabel(project.source_connection?.status)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       </div>
+
+      <section className="section-block findings-preview">
+        <div className="section-title"><h2>Highest priority</h2><button className="link" onClick={() => go('Findings')}>All findings</button></div>
+        {open.length === 0 ? <Empty title="No open findings">Run a scan to check connected source.</Empty> : (
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead><tr><th>Severity</th><th>Finding</th><th>Project</th><th>Status</th><th>Detected</th></tr></thead>
+              <tbody>{[...open].sort((a, b) => b.priority - a.priority).slice(0, 5).map((finding) => (
+                <tr key={`${finding.project_id}-${finding.id}`} tabIndex="0" onClick={() => openIssue(finding)} onKeyDown={(event) => event.key === 'Enter' && openIssue(finding)}>
+                  <td><Severity value={finding.severity} /></td>
+                  <td><strong>{finding.guide.title}</strong><small className="cell-sub mono">{finding.file}:{finding.line}</small></td>
+                  <td>{finding.project_name}</td><td>{finding.status.replaceAll('_', ' ')}</td><td>{when(finding.ts)}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </>
   );
 }

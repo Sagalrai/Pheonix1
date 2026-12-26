@@ -2,11 +2,12 @@
   "name": "phoenix-demo",
   "private": true,
   "scripts": {
-    "dev": "next dev -p 3000 -H ${HOST:-127.0.0.1}",
+    "dev": "node server.js",
     "build": "next build",
-    "start": "next start -p 3000 -H ${HOST:-127.0.0.1}",
+    "start": "NODE_ENV=production node server.js",
     "test": "node --test test/*.test.mjs",
-    "demo:reset": "node scripts/reset-demo.mjs"
+    "demo:reset": "node scripts/reset-demo.mjs",
+    "health": "node -e \"fetch('http://127.0.0.1:3000/api/health').then(r=>{if(!r.ok)process.exit(1);return r.json()}).then(j=>console.log(j.status)).catch(()=>process.exit(1))\""
   },
   "dependencies": {
     "better-sqlite3": "13.2.0",

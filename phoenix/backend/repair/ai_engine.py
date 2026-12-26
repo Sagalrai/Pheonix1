@@ -208,7 +208,7 @@ def _generate_content(
             kind="configuration",
             retryable=False,
         )
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash").strip()
     if not model:
         raise GeminiRequestError(
             "GEMINI_MODEL is empty. Choose an available Gemini model.",

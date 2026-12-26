@@ -172,7 +172,8 @@ class ApprovalWorkflowTests(unittest.TestCase):
         backup = self.backups / str(finding_id) / "lib/auth.mjs"
         self.assertEqual(backup.read_bytes(), self.original_bytes)
         self.assertEqual(backup.parent.parent.stat().st_mode & 0o777, 0o700)
-        self.assertIn("# tests 2", finding["logs"])
+        self.assertRegex(finding["logs"], r"# tests [1-9]\d*")
+        self.assertIn("# fail 0", finding["logs"])
         self.assertEqual(finding["finding_status"], "verified_fixed")
         self.assertIn("Semgrep rescan: PASS", finding["logs"])
         self.assertIn("Updated project rescan: PASS", finding["logs"])

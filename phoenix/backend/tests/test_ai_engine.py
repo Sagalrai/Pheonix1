@@ -66,7 +66,7 @@ class GeminiRepairTests(unittest.TestCase):
     def setUp(self):
         self.environment = patch.dict(
             os.environ,
-            {"GEMINI_API_KEY": "test-key-not-for-logging", "GEMINI_MODEL": "gemini-2.5-flash"},
+            {"GEMINI_API_KEY": "test-key-not-for-logging", "GEMINI_MODEL": "gemini-3.5-flash"},
         )
         self.environment.start()
         self.addCleanup(self.environment.stop)
@@ -81,7 +81,7 @@ class GeminiRepairTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertEqual(request.get_header("X-goog-api-key"), "test-key-not-for-logging")
         self.assertNotIn("test-key-not-for-logging", request.full_url)
-        self.assertIn("gemini-2.5-flash:generateContent", request.full_url)
+        self.assertIn("gemini-3.5-flash:generateContent", request.full_url)
         self.assertEqual(urlopen.call_args.kwargs["timeout"], 30)
         urlopen.assert_called_once()
 

@@ -1,5 +1,6 @@
 import { db, hash } from '../../../../lib/db.mjs';
-import { startSession, current, token, record, alertEvent } from '../../../../lib/session.mjs';
+import { startSession, current, token, record } from '../../../../lib/session.mjs';
+import { reportActivity } from '../../../../lib/monitoring.mjs';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 const json = (d, status = 200, headers) => Response.json(d, { status, headers });
@@ -7,7 +8,8 @@ const all = (sql, ...a) => db.prepare(sql).all(...a);
 const run = (sql, ...a) => db.prepare(sql).run(...a);
 const text = (v, max = 200) => String(v ?? '').trim().slice(0, max);
 
-export async function GET(req, { params: { action } }) {
+export async function GET(req, { params }) {
+  const { action } = await params;
   const me = current(req);
   if (action === 'catalog') {
     const q = `%${text(new URL(req.url).searchParams.get('q'), 50)}%`;
@@ -17,16 +19,25 @@ export async function GET(req, { params: { action } }) {
   if (action === 'orders') return me ? json(all('SELECT * FROM orders WHERE user_id=? ORDER BY id DESC', me.id)) : json({ error: 'Sign in first' }, 401);
   if (action === 'admin') {
     if (!me?.admin || me.role !== 'admin') {
-      alertEvent('access_denied', me?.username || 'anonymous', 403);
+      record('access_denied', '', 403);
+      reportActivity('security_event', { method: 'GET', url: '/api/store/admin', status: 403 });
       return json({ error: 'Admin only' }, 403);
     }
-    let phoenix = false;
-    try {
-      const r = await fetch(`${process.env.PHOENIX_URL}/agent/ping`, { signal: AbortSignal.timeout(2000),
-        headers: { authorization: `Bearer ${process.env.PHOENIX_AGENT_TOKEN}` } });
-      phoenix = r.ok;
-    } catch {}
-    return json({ phoenix,
+    let phoenixApiReachable = false;
+    const phoenixUrl = process.env.PHOENIX_API_URL || process.env.PHOENIX_URL;
+    const phoenixToken = process.env.PHOENIX_PROJECT_TOKEN || process.env.PHOENIX_AGENT_TOKEN;
+    if (phoenixUrl && phoenixToken) {
+      try {
+        const r = await fetch(`${phoenixUrl.replace(/\/$/, '')}/agent/ping`, {
+          signal: AbortSignal.timeout(2000),
+          headers: { authorization: `Bearer ${phoenixToken}` },
+        });
+        phoenixApiReachable = r.ok;
+      } catch {
+        phoenixApiReachable = false;
+      }
+    }
+    return json({ phoenix_api_reachable: phoenixApiReachable,
       stats: all(`SELECT (SELECT COUNT(*) FROM users) users, (SELECT COUNT(*) FROM products) products,
         (SELECT COUNT(*) FROM orders) orders, (SELECT COALESCE(SUM(total),0) FROM orders WHERE status!='cancelled') revenue`)[0],
       users: all('SELECT id,username,name,role FROM users'), products: all('SELECT * FROM products'),
@@ -36,7 +47,8 @@ export async function GET(req, { params: { action } }) {
   return json({ error: 'Not found' }, 404);
 }
 
-export async function POST(req, { params: { action } }) {
+export async function POST(req, { params }) {
+  const { action } = await params;
   // Reject cross-origin writes. Command-line clients send no Origin header.
   const origin = req.headers.get('origin');
   if (origin && new URL(origin).host !== req.headers.get('host')) return json({ error: 'Bad origin' }, 403);
@@ -53,8 +65,10 @@ export async function POST(req, { params: { action } }) {
   if (action === 'admin-login') {
     const u = text(b.username);
     const row = db.prepare("SELECT id FROM users WHERE username=? AND password_hash=? AND role='admin'").get(u, hash(String(b.password ?? '').slice(0, 200)));
-    alertEvent('admin_login', u, row ? 200 : 401);
-    return row ? json({ ok: true }, 200, startSession(row.id, true)) : json({ error: 'Wrong credentials' }, 401);
+    const status = row ? 200 : 401;
+    record('admin_login', u, status);
+    reportActivity('admin_login', { method: 'POST', url: '/api/store/admin-login', status });
+    return row ? json({ ok: true }, status, startSession(row.id, true)) : json({ error: 'Wrong credentials' }, status);
   }
   if (action === 'logout') { run('DELETE FROM sessions WHERE token=?', token(req)); return json({ ok: true }); }
   if (action === 'contact') { run('INSERT INTO messages(email,body) VALUES(?,?)', text(b.email), text(b.body, 1000)); return json({ ok: true }); }
@@ -73,11 +87,19 @@ export async function POST(req, { params: { action } }) {
         if (!lines.length) throw new Error('empty');
         run('INSERT INTO orders(user_id,items,total) VALUES(?,?,?)', me.id, lines.join(', '), total);
       })();
+      reportActivity('checkout', { method: 'POST', url: '/api/store/order', status: 200 });
       return json({ ok: true });
-    } catch { return json({ error: 'Cart is empty or exceeds stock' }, 400); }
+    } catch {
+      reportActivity('checkout', { method: 'POST', url: '/api/store/order', status: 400 });
+      return json({ error: 'Cart is empty or exceeds stock' }, 400);
+    }
   }
   if (action === 'admin') {
-    if (!me.admin || me.role !== 'admin') { alertEvent('access_denied', me.username, 403); return json({ error: 'Admin only' }, 403); }
+    if (!me.admin || me.role !== 'admin') {
+      record('access_denied', '', 403);
+      reportActivity('security_event', { method: 'POST', url: '/api/store/admin', status: 403 });
+      return json({ error: 'Admin only' }, 403);
+    }
     const id = Number(b.id) || 0;
     if (b.op === 'saveProduct') {
       const v = [text(b.name, 80), text(b.icon, 8) || '📦', text(b.description, 300), Number(b.price), Number(b.stock)];
@@ -90,6 +112,7 @@ export async function POST(req, { params: { action } }) {
     else if (b.op === 'settings') run("UPDATE settings SET v=? WHERE k='store_name'", text(b.name, 60));
     else return json({ error: 'Unknown operation' }, 400);
     record('admin_change', `${me.username}: ${b.op}`, 200);
+    reportActivity('admin_action', { method: 'POST', url: '/api/store/admin', status: 200, action: b.op });
     return json({ ok: true });
   }
   return json({ error: 'Not found' }, 404);

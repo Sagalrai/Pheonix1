@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -21,6 +22,7 @@ import main
 
 class ProjectConnectionTests(unittest.TestCase):
     def setUp(self):
+        main.RATE_WINDOWS.clear()
         self.environment = patch.dict(
             os.environ,
             {"PHOENIX_ADMIN_KEY": "test-admin-key-long-enough", "PHOENIX_ADMIN_ID": "test-owner"},
@@ -203,6 +205,158 @@ class ProjectConnectionTests(unittest.TestCase):
         serialized = repr(state)
         self.assertNotIn(token, serialized)
         self.assertNotIn("token_hash", serialized)
+
+    def test_runtime_events_are_redacted_and_do_not_count_heartbeats_as_logs(self):
+        token = self.issue("alpha")
+        response = self.client.post(
+            "/runtime/events",
+            headers={"authorization": f"Bearer {token}"},
+            json={
+                "event_type": "application_error",
+                "category": "api_error",
+                "severity": "high",
+                "message": 'request failed token="private-value"',
+                "details": "Authorization: Bearer private-bearer",
+                "source": "orders-api",
+            },
+        )
+        self.assertEqual(response.status_code, 202, response.text)
+        events = self.client.get("/projects/alpha/runtime/events", headers=self.headers).json()
+        self.assertTrue(events["log_events_received"])
+        self.assertEqual(events["events"][0]["event_type"], "application_error")
+        self.assertEqual(events["events"][0]["project_id"], "alpha")
+        self.assertNotIn("private-value", repr(events))
+        self.assertNotIn("private-bearer", repr(events))
+        self.assertEqual(
+            models.query("SELECT runtime_status FROM projects WHERE id='alpha'")[0]["runtime_status"],
+            "disconnected",
+        )
+
+        heartbeat_token = self.issue("beta")
+        heartbeat = self.client.post(
+            "/agent/heartbeat",
+            headers={"authorization": f"Bearer {heartbeat_token}"},
+            json={"agent_id": "heartbeat-agent", "agent_name": "worker", "agent_version": "0.2.0"},
+        )
+        self.assertEqual(heartbeat.status_code, 200, heartbeat.text)
+        beta_events = self.client.get("/projects/beta/runtime/events", headers=self.headers).json()
+        self.assertTrue(beta_events["heartbeat_confirmed"])
+        self.assertFalse(beta_events["log_events_received"])
+        self.assertEqual(beta_events["runtime_status"], "connected")
+
+    def test_runtime_event_retries_are_idempotent(self):
+        token = self.issue("alpha")
+        payload = {
+            "event_type": "product_search",
+            "event_id": "00000000-0000-4000-8000-000000000001",
+            "category": "application_log",
+            "severity": "info",
+            "message": "HTTP GET / returned 200 in 8 ms",
+            "source": "Phoenix Test Website",
+        }
+        headers = {"authorization": f"Bearer {token}"}
+        first = self.client.post("/runtime/events", headers=headers, json=payload)
+        retry = self.client.post("/runtime/events", headers=headers, json=payload)
+        self.assertEqual(first.status_code, 202, first.text)
+        self.assertEqual(retry.status_code, 202, retry.text)
+        self.assertTrue(retry.json()["duplicate"])
+        events = self.client.get("/projects/alpha/runtime/events", headers=self.headers).json()
+        self.assertEqual(events["total_events"], 1)
+        self.assertEqual(len(events["events"]), 1)
+        self.assertEqual(events["events"][0]["event_type"], "product_search")
+
+    def test_stale_runtime_heartbeat_becomes_disconnected(self):
+        token = self.issue("alpha")
+        heartbeat = self.client.post(
+            "/agent/heartbeat",
+            headers={"authorization": f"Bearer {token}"},
+            json={"agent_id": "stale-agent", "agent_name": "website", "agent_version": "0.2.0"},
+        )
+        self.assertEqual(heartbeat.status_code, 200, heartbeat.text)
+        models.query(
+            "UPDATE projects SET runtime_last_heartbeat_at=? WHERE id='alpha'",
+            (time.time() - 46,),
+        )
+        status = self.client.get("/projects/alpha/runtime/events", headers=self.headers).json()
+        self.assertEqual(status["runtime_status"], "disconnected")
+        agent = models.query("SELECT status FROM agents WHERE project='alpha'")[0]
+        self.assertEqual(agent["status"], "disconnected")
+
+    def test_runtime_and_source_disconnects_are_independent(self):
+        token = self.issue("alpha")
+        models.query(
+            """INSERT INTO source_connections(
+                   project,provider,repository,branch,source_path,status,updated_at
+               ) VALUES(?,?,?,?,?,?,?)""",
+            ("alpha", "github", "owner/repo", "main", "", "connected", 1.0),
+        )
+        disconnected = self.client.post(
+            "/projects/alpha/runtime/disconnect",
+            headers=self.headers,
+        )
+        self.assertEqual(disconnected.status_code, 200, disconnected.text)
+        self.assertEqual(
+            models.query("SELECT status FROM source_connections WHERE project='alpha'")[0]["status"],
+            "connected",
+        )
+        rejected = self.client.post(
+            "/agent/heartbeat",
+            headers={"authorization": f"Bearer {token}"},
+            json={"agent_id": "alpha-agent", "agent_name": "worker", "agent_version": "0.2.0"},
+        )
+        self.assertEqual(rejected.status_code, 401)
+
+        new_token = self.client.post(
+            "/projects/alpha/runtime/rotate",
+            headers=self.headers,
+        ).json()["connection_token"]
+        response = self.client.post(
+            "/projects/alpha/source/disconnect",
+            headers=self.headers,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        source = models.query("SELECT status,credential_ciphertext FROM source_connections WHERE project='alpha'")[0]
+        self.assertEqual(source["status"], "disconnected")
+        self.assertEqual(source["credential_ciphertext"], "")
+        self.assertEqual(
+            models.query(
+                "SELECT status FROM connection_tokens WHERE project='alpha' AND token_hash=?",
+                (main.hash_project_token(new_token),),
+            )[0]["status"],
+            "active",
+        )
+
+    def test_github_connection_stores_only_encrypted_credential(self):
+        source_root = Path(self.database.name) / "sources"
+        extracted = source_root / "snapshot"
+        extracted.mkdir(parents=True)
+        with patch.dict(os.environ, {"PHOENIX_SOURCE_ROOT": str(source_root)}), \
+             patch.object(main, "github_repositories", return_value=[
+                 {"full_name": "owner/repo", "private": True},
+             ]), \
+             patch.object(main, "github_branches", return_value=["main"]), \
+             patch.object(main, "extract_repository", return_value=extracted), \
+             patch.object(main, "encrypt_token", return_value="encrypted-credential"):
+            response = self.client.post(
+                "/projects/alpha/source/github",
+                headers=self.headers,
+                json={
+                    "github_token": "github_pat_this-is-a-test-credential",
+                    "repository": "owner/repo",
+                    "branch": "main",
+                },
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("github_pat_", response.text)
+        source = models.query(
+            "SELECT provider,repository,branch,status,credential_ciphertext "
+            "FROM source_connections WHERE project='alpha'"
+        )[0]
+        self.assertEqual(source["provider"], "github")
+        self.assertEqual(source["status"], "connected")
+        self.assertEqual(source["credential_ciphertext"], "encrypted-credential")
+        listing = self.client.get("/projects", headers=self.headers)
+        self.assertNotIn("github_pat_", listing.text)
 
 
 if __name__ == "__main__":

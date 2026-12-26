@@ -4,4 +4,5 @@ export async function api(path, body) {
   if (!r.ok) throw new Error(d.error);
   return d;
 }
+export const trackActivity = (eventType) => api('/api/activity', { event_type: eventType });
 export const fields = (e) => { e.preventDefault(); return Object.fromEntries(new FormData(e.target)); };

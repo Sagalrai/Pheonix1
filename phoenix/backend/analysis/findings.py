@@ -467,10 +467,7 @@ def retry_repair(project: str, target: Path, finding_id: int):
 def investigate(project: str, target: Path):
     with lock:
         try:
-            project_rows = query(
-                "SELECT gemini_enabled FROM projects WHERE id=?", (project,)
-            )
-            if not project_rows:
+            if not query("SELECT id FROM projects WHERE id=?", (project,)):
                 record_attempt(
                     project,
                     None,
@@ -501,7 +498,6 @@ def investigate(project: str, target: Path):
             f"Scan finished. Phoenix found {len(findings)} security issue(s).",
             f"Semgrep checked supported source files under {target}.",
         )
-        allow_gemini = bool(project_rows[0]["gemini_enabled"])
         found = {item.get("fingerprint") for item in findings}
         for old in query(
             """SELECT id,fingerprint FROM findings WHERE project=?
@@ -521,6 +517,25 @@ def investigate(project: str, target: Path):
                 (project, finding["fingerprint"]),
             )
             if existing:
+                query(
+                    """UPDATE findings SET file=?,line=?,line_end=?,message=?,severity=?,category=?,
+                           detection_source=?,confidence=?,finding_status=?,rule_id=?,evidence=?,
+                           root_cause=?,impact=?,recommended_fix=?,security_property=?,source_revision=?
+                       WHERE id=? AND project=?""",
+                    (
+                        finding["file"], finding["line"], finding["line_end"], finding["message"],
+                        finding["severity"], finding["category"],
+                        finding.get("detection_source", "Semgrep"), finding["confidence"],
+                        finding["finding_status"], finding["rule_id"], finding["evidence"],
+                        finding["root_cause"], finding["impact"], finding["recommended_fix"],
+                        finding["security_property"],
+                        query(
+                            "SELECT source_revision FROM source_connections WHERE project=?",
+                            (project,),
+                        )[0]["source_revision"],
+                        existing[0]["id"], project,
+                    ),
+                )
                 record_attempt(
                     project,
                     existing[0]["id"],
@@ -530,15 +545,18 @@ def investigate(project: str, target: Path):
                     f"{finding['file']}:{finding['line']} — {finding['message']}",
                 )
                 continue
+            source_revision = query(
+                "SELECT source_revision FROM source_connections WHERE project=?",
+                (project,),
+            )
+            revision = source_revision[0]["source_revision"] if source_revision else ""
             finding_id = query(
                 """INSERT INTO findings(
                        project,ts,file,line,line_end,message,status,severity,category,
-                       application_status,repair_status,confidence,finding_status,
+                       application_status,repair_status,detection_source,confidence,finding_status,
                        rule_id,fingerprint,evidence,root_cause,impact,recommended_fix,
-                       security_property
-                   ) VALUES(?,?,?,?,?,?,
-                            ?,?,?,?,?,
-                            ?,?,?,?,?,?,?,?,?)""",
+                       security_property,source_revision
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     project,
                     time.time(),
@@ -550,7 +568,8 @@ def investigate(project: str, target: Path):
                     finding["severity"],
                     finding["category"],
                     "not_requested",
-                    "not_started",
+                    "not_requested",
+                    finding.get("detection_source", "Semgrep"),
                     finding["confidence"],
                     "potential",
                     finding["rule_id"],
@@ -560,6 +579,7 @@ def investigate(project: str, target: Path):
                     finding["impact"],
                     finding["recommended_fix"],
                     finding["security_property"],
+                    revision,
                 ),
             )
             record_attempt(
@@ -570,18 +590,3 @@ def investigate(project: str, target: Path):
                 "Phoenix found a security issue.",
                 f"{finding['file']}:{finding['line']} — {finding['message']}",
             )
-            if not allow_gemini:
-                query(
-                    "UPDATE findings SET repair_status='not_requested' WHERE id=? AND project=?",
-                    (finding_id, project),
-                )
-                record_attempt(
-                    project,
-                    finding_id,
-                    "repair_generation",
-                    "skipped",
-                    "No fix was suggested because Gemini is turned off for this project.",
-                    "Turn on Gemini for this project to request repair suggestions.",
-                )
-                continue
-            process_finding(project, target, finding_id, finding)

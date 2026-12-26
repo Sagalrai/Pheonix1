@@ -6,6 +6,7 @@ export async function request(path, key, { method = 'GET', body } = {}) {
     response = await fetch(`${API}${path}`, {
       method,
       body: body && JSON.stringify(body),
+      credentials: 'omit',
       headers: { ...(body && { 'content-type': 'application/json' }), ...(key && { 'x-admin-key': key }) },
     });
   } catch {

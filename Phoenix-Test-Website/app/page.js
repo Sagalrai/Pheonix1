@@ -1,6 +1,6 @@
 'use client';
 import { useEffect, useState } from 'react';
-import { api, fields } from '../lib/client';
+import { api, fields, trackActivity } from '../lib/client';
 
 export default function Store() {
   const [data, setData] = useState({ products: [] }), [view, setView] = useState('Shop'), [q, setQ] = useState('');
@@ -8,8 +8,21 @@ export default function Store() {
   const load = () => api(`/api/store/catalog?q=${encodeURIComponent(q)}`).then(setData);
   useEffect(() => { load(); }, [q]);
   const act = async (fn, ok) => { try { await fn(); setMsg(ok); await load(); } catch (e) { setMsg(e.message); } };
-  const go = (v) => { setView(v); setMsg(''); setItem(null); if (v === 'Orders') api('/api/store/orders').then(setOrders).catch((e) => setMsg(e.message)); };
-  const add = (p) => { setCart({ ...cart, [p.id]: (cart[p.id] || 0) + 1 }); setMsg(`Added ${p.name}`); };
+  const go = (v) => {
+    const nextView = v.split(' (')[0];
+    setView(nextView); setMsg(''); setItem(null);
+    if (nextView === 'Orders') api('/api/store/orders').then(setOrders).catch((e) => setMsg(e.message));
+    if (nextView === 'Cart') trackActivity('checkout_view').catch((e) => setMsg(e.message));
+  };
+  const add = (p) => {
+    setCart({ ...cart, [p.id]: (cart[p.id] || 0) + 1 });
+    setMsg(`Added ${p.name}`);
+    trackActivity('cart_add').catch((e) => setMsg(e.message));
+  };
+  const removeCart = () => {
+    setCart({});
+    trackActivity('cart_remove').catch((e) => setMsg(e.message));
+  };
   const lines = data.products.filter((p) => cart[p.id]);
   const me = data.me;
 
@@ -24,12 +37,12 @@ export default function Store() {
         <input aria-label="Search" placeholder="Search products" value={q} onChange={(e) => setQ(e.target.value)} />
         <div className="grid" style={{ marginTop: 16 }}>{data.products.map((p) => <div className="card" key={p.id}>
           <div className="icon">{p.icon}</div><h3>{p.name}</h3><p>${p.price}</p>
-          <button onClick={() => setItem(p)}>Details</button> <button onClick={() => add(p)}>Add to cart</button></div>)}</div></>}
+          <button onClick={() => { setItem(p); trackActivity('product_view').catch((e) => setMsg(e.message)); }}>Details</button> <button onClick={() => add(p)}>Add to cart</button></div>)}</div></>}
       {item && <div className="card"><div className="icon">{item.icon}</div><h2>{item.name}</h2><p>{item.description}</p>
         <p>${item.price}, {item.stock} in stock</p><button onClick={() => add(item)}>Add to cart</button> <button onClick={() => setItem(null)}>Back to shop</button></div>}
       {view === 'Cart' && <div className="card">{lines.map((p) => <p key={p.id}>{cart[p.id]} x {p.name}: ${p.price * cart[p.id]}</p>)}
         <button onClick={() => act(async () => { await api('/api/store/order', { cart }); setCart({}); }, 'Order placed')}>Place order</button>{' '}
-        <button onClick={() => setCart({})}>Empty cart</button></div>}
+        <button onClick={removeCart}>Empty cart</button></div>}
       {view === 'Orders' && orders.map((o) => <div className="card" key={o.id}>Order {o.id}: {o.items}. ${o.total}, {o.status}</div>)}
       {view === 'Sign in' && !me && <>
         {[['Sign in', '/api/login'], ['Create account', '/api/store/register']].map(([label, url]) =>

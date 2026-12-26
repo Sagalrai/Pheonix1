@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from database.models import query
+from source_control import valid_source_path
 
 PRODUCT_ROOT = Path(__file__).resolve().parent.parent
 BACKEND_ROOT = PRODUCT_ROOT / "backend"
@@ -46,6 +47,15 @@ def project_target(project: str) -> Path:
     rows = query("SELECT target_path FROM projects WHERE id=?", (project,))
     if not rows:
         raise HTTPException(404, "Project not found")
+    sources = query(
+        "SELECT provider,source_path,status FROM source_connections WHERE project=?",
+        (project,),
+    )
+    if sources and sources[0]["provider"] == "github" and sources[0]["status"] == "connected":
+        source_path = Path(sources[0]["source_path"])
+        if valid_source_path(source_path):
+            return source_path.resolve(strict=True)
+        raise HTTPException(409, "Connected GitHub source folder is unavailable")
     try:
         target = Path(rows[0]["target_path"]).resolve(strict=True)
     except (OSError, RuntimeError, ValueError):

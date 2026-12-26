@@ -1,109 +1,152 @@
-import { useState } from 'react';
-import { isOpen, stateOf, when } from '../lib';
-import { Confirm, Empty, IssueRow, Severity } from '../ui';
+import { useMemo, useState } from 'react';
+import { isOpen, SEVERITY, stateOf, when } from '../lib';
+import { Empty, Severity } from '../ui';
 
-function Fix({ finding: f, run, busy }) {
-  const failed = f.repair_status === 'failed' || f.status === 'rolled_back' || (f.status === 'detected' && f.error_message);
-  if (f.status === 'repairing' || f.status === 'applying') return <p>Phoenix is preparing and testing a change. This page updates by itself.</p>;
-  if (!f.diff) {
-    return failed
-      ? <><p className="warn">{f.error_message}</p>{f.retryable ? <button className="btn" disabled={busy} onClick={() => run('repair', 'Trying again.')}>Try again</button> : null}</>
-      : <p className="muted">No automatic fix for this one yet. Follow the steps above, then scan again. Automatic fixes need AI help turned on and work on issues inside a named function.</p>;
-  }
+const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3 };
+
+function CodeEvidence({ finding }) {
+  const lines = (finding.evidence || '').split('\n');
   return (
-    <>
-      {f.repair_explanation && <p>{f.repair_explanation}</p>}
-      {f.remaining_risks && <p><strong>Check before approving:</strong> {f.remaining_risks}</p>}
-      <pre className="diff">{f.diff.split('\n').filter(Boolean).map((line, i) => (
-        <span key={i} className={line.startsWith('+') && !line.startsWith('+++') ? 'add' : line.startsWith('-') && !line.startsWith('---') ? 'del' : ''}>{line}{'\n'}</span>
-      ))}</pre>
-      {f.error_message && <p className="warn">{f.error_message}</p>}
-      {f.status === 'awaiting_approval' && (
-        <div className="actions">
-          <Confirm label="Apply this fix" confirm="Yes, change my file" className="btn primary" disabled={busy}
-            onConfirm={() => run('approve', 'Fix applied and checked.')} />
-          <button className="btn" disabled={busy} onClick={() => run('reject', 'Fix declined. Your file is unchanged.')}>Decline</button>
-          <button className="btn" disabled={busy} onClick={() => run('retest', 'Tests finished.')}>Test again</button>
-        </div>
-      )}
-      {f.logs && <details><summary>Test results</summary><pre>{f.logs}</pre></details>}
-    </>
+    <pre className="finding-code" aria-label="Matched source code">
+      {lines.map((line, index) => {
+        const lineNumber = finding.line + index;
+        const matched = lineNumber <= (finding.line_end || finding.line);
+        return (
+          <span key={lineNumber} className={matched ? 'finding-code-line matched' : 'finding-code-line'}>
+            <span className="finding-code-number">{lineNumber}</span>{line}{'\n'}
+          </span>
+        );
+      })}
+    </pre>
   );
 }
 
-function Detail({ finding: f, project, aiReady, history, busy, act }) {
-  const { guide } = f;
-  const run = (action, done) => act((api) => api(`/projects/${f.project_id}/findings/${f.id}/${action}`, { method: 'POST' }), done);
+function Detail({ finding: f, siblings, openIssue, busy, act }) {
+  const index = siblings.findIndex((item) => item.id === f.id);
+  const run = (action, done) => act(
+    (api) => api(`/projects/${f.project_id}/findings/${f.id}/${action}`, { method: 'POST' }),
+    done,
+  );
+  const navigate = (offset) => {
+    const next = siblings[index + offset];
+    if (next) openIssue(next);
+  };
   return (
-    <article className="detail">
-      <header>
-        <Severity value={f.severity} />
-        <h1>{guide.title}</h1>
-        <p className="muted"><span className="mono">{f.file}:{f.line}</span> in {f.project_name}. {stateOf(f)}.</p>
-      </header>
-      {f.evidence && <pre>{f.evidence}</pre>}
-      {f.attacks_seen > 0 && <p className="notice">Monitoring saw {f.attacks_seen} related attempt(s) in the last 7 days. Fix this soon.</p>}
-
-      <h2>How an attacker would use it</h2>
-      <p className="prose">{f.attack_scenario || guide.attack}</p>
-      {!f.attack_scenario && guide.example && <p><span className="muted">Typical input: </span><code>{guide.example}</code></p>}
-      {f.impact && <p><strong>What is at risk:</strong> {f.impact}</p>}
-      {project?.gemini_enabled && aiReady && isOpen(f)
-        ? <button className="btn" disabled={busy} onClick={() => run('analyze', 'AI review added.')}>{f.attack_scenario ? 'Review again with AI' : 'Analyse this code with AI'}</button>
-        : (!project?.gemini_enabled || !aiReady) && <p className="muted">Add a Gemini key and turn on AI help in Setup for an attack review specific to your code.</p>}
-
-      <h2>How to fix it</h2>
-      <ol>{guide.fix_steps.map((step) => <li key={step}>{step}</li>)}</ol>
-      {guide.safe_code && <pre>{guide.safe_code}</pre>}
-      <p><strong>Check it on your own copy:</strong> <span className="prose">{f.test_steps || guide.test}</span></p>
-
-      <h2>Proposed change</h2>
-      <Fix finding={f} run={run} busy={busy} />
-
-      {history.length > 0 && (
-        <details>
-          <summary>History ({history.length})</summary>
-          <ul className="history">{history.map((a) => (
-            <li key={a.id}><span className="muted">{when(a.ts)}</span><span>{a.summary}</span></li>
-          ))}</ul>
-        </details>
-      )}
+    <article className="issue-detail">
+      <Severity value={f.severity} />
+      <h1>{f.guide.title}</h1>
+      <p className="detail-meta">
+        <span className="mono">{f.file}:{f.line}{f.line_end !== f.line ? `–${f.line_end}` : ''}</span>
+        {' · '}{f.project_name}{' · '}{stateOf(f)}
+      </p>
+      <dl className="finding-facts">
+        <div><dt>Category</dt><dd>{f.category}</dd></div>
+        <div><dt>Confidence</dt><dd>{f.confidence}</dd></div>
+        <div><dt>Detection source</dt><dd>{f.detection_source || 'Semgrep'}</dd></div>
+        <div><dt>Rule ID</dt><dd className="mono">{f.rule_id}</dd></div>
+        <div><dt>Detection status</dt><dd>{f.finding_status || 'potential'}</dd></div>
+      </dl>
+      <h2>Matched source</h2>
+      {f.evidence
+        ? <CodeEvidence finding={f} />
+        : <p className="muted">No source snippet was returned by the scanner.</p>}
+      <h2>Rule explanation</h2>
+      <p>{f.root_cause || f.message}</p>
+      {f.impact && <p><strong>Why it matters:</strong> {f.impact}</p>}
+      {f.recommended_fix && <p><strong>Rule guidance:</strong> {f.recommended_fix}</p>}
+      <footer className="actions finding-navigation">
+        <button className="btn" disabled={busy || index <= 0} onClick={() => navigate(-1)}>Previous in file</button>
+        <span className="detail-meta">{siblings.length ? `${index + 1} of ${siblings.length} in this file` : 'No other findings in this file'}</span>
+        <button className="btn" disabled={busy || index < 0 || index >= siblings.length - 1} onClick={() => navigate(1)}>Next in file</button>
+      </footer>
       <footer className="actions">
-        {f.status === 'detected' && <button className="btn" disabled={busy} onClick={() => run('ignore', 'Dismissed. You can reopen it later.')}>Not a problem</button>}
-        {(f.status === 'ignored' || f.status === 'rejected') && <button className="btn" disabled={busy} onClick={() => run('reopen', 'Issue reopened.')}>Reopen</button>}
+        {f.status === 'detected' && <button className="btn" disabled={busy} onClick={() => run('ignore', 'Finding dismissed.')}>Dismiss</button>}
+        {f.status === 'ignored' && <button className="btn" disabled={busy} onClick={() => run('reopen', 'Finding reopened.')}>Reopen</button>}
       </footer>
     </article>
   );
 }
 
-export default function Issues({ findings, projects, states, health, selected, openIssue, busy, act }) {
-  const [show, setShow] = useState('open');
+export default function Issues({ findings, selected, openIssue, busy, act }) {
   const [search, setSearch] = useState('');
+  const [status, setStatus] = useState('open');
+  const [severity, setSeverity] = useState('');
+  const [category, setCategory] = useState('');
+  const [sort, setSort] = useState({ key: 'severity', direction: 'asc' });
   const needle = search.trim().toLowerCase();
-  const list = findings
-    .filter((f) => (show === 'open' ? isOpen(f) : show === 'closed' ? !isOpen(f) : true))
-    .filter((f) => !needle || [f.guide.title, f.file, f.project_name].join(' ').toLowerCase().includes(needle))
-    .sort((a, b) => b.priority - a.priority);
-  const current = findings.find((f) => f.id === selected?.id && f.project_id === selected?.project_id) || list[0];
+  const categories = [...new Set(findings.map((finding) => finding.category))].sort();
+
+  const list = useMemo(() => findings
+    .filter((finding) => (status === 'open' ? isOpen(finding) : status === 'closed' ? !isOpen(finding) : true))
+    .filter((finding) => !severity || finding.severity === severity)
+    .filter((finding) => !category || finding.category === category)
+    .filter((finding) => !needle || [finding.guide.title, finding.file, finding.project_name].join(' ').toLowerCase().includes(needle))
+    .sort((a, b) => {
+      let result = 0;
+      if (sort.key === 'severity') result = (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9);
+      else if (sort.key === 'title') result = a.guide.title.localeCompare(b.guide.title);
+      else if (sort.key === 'category') result = a.category.localeCompare(b.category);
+      else if (sort.key === 'file') result = a.file.localeCompare(b.file);
+      else if (sort.key === 'status') result = stateOf(a).localeCompare(stateOf(b));
+      else result = a.ts - b.ts;
+      return result * (sort.direction === 'asc' ? 1 : -1);
+    }), [findings, needle, severity, category, sort, status]);
+
+  const current = list.find((finding) => finding.id === selected?.id && finding.project_id === selected?.project_id)
+    || list[0];
+  const siblings = current ? list.filter((finding) => (
+    finding.project_id === current.project_id && finding.file === current.file
+  )) : [];
+  const sortBy = (key) => setSort((currentSort) => ({
+    key,
+    direction: currentSort.key === key && currentSort.direction === 'asc' ? 'desc' : 'asc',
+  }));
+  const header = (label, key) => (
+    <th aria-sort={sort.key === key ? (sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}>
+      <button className="table-sort" onClick={() => sortBy(key)}>{label}{sort.key === key ? (sort.direction === 'asc' ? ' ↑' : ' ↓') : ''}</button>
+    </th>
+  );
 
   return (
-    <div className="split">
-      <aside>
-        <div className="filters">
-          <input type="search" aria-label="Search issues" placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} />
-          <select aria-label="Which issues" value={show} onChange={(e) => setShow(e.target.value)}>
-            <option value="open">Open</option><option value="closed">Closed</option><option value="all">All</option>
-          </select>
-        </div>
-        {list.length === 0
-          ? <Empty title="No issues here">Change the filter or run a scan from Home.</Empty>
-          : <div className="list">{list.map((f) => <IssueRow key={`${f.project_id}-${f.id}`} finding={f} selected={current === f} onOpen={openIssue} />)}</div>}
-      </aside>
-      {current
-        ? <Detail key={`${current.project_id}-${current.id}`} finding={current} busy={busy} act={act} aiReady={health.gemini_configured}
-          project={projects.find((p) => p.id === current.project_id)}
-          history={(states[current.project_id]?.attempts || []).filter((a) => a.finding_id === current.id)} />
-        : <Empty title="Pick an issue">Its explanation and fix appear here.</Empty>}
-    </div>
+    <>
+      <section className="page-heading"><div><h1>Findings</h1><p>{list.length} matching findings</p></div></section>
+      <div className="issue-toolbar">
+        <input type="search" aria-label="Search findings" placeholder="Search finding, file, project" value={search} onChange={(event) => setSearch(event.target.value)} />
+        <select className="finding-filter" aria-label="Finding status" value={status} onChange={(event) => setStatus(event.target.value)}>
+          <option value="open">Open</option><option value="closed">Closed</option><option value="all">All statuses</option>
+        </select>
+        <select className="finding-filter" aria-label="Severity" value={severity} onChange={(event) => setSeverity(event.target.value)}>
+          <option value="">All severity</option>{Object.entries(SEVERITY).map(([value, name]) => <option value={value} key={value}>{name}</option>)}
+        </select>
+        <select className="finding-filter" aria-label="Vulnerability category" value={category} onChange={(event) => setCategory(event.target.value)}>
+          <option value="">All categories</option>{categories.map((value) => <option value={value} key={value}>{value}</option>)}
+        </select>
+      </div>
+      <div className="issue-layout">
+        <section className="table-scroll">
+          {list.length === 0 ? <Empty title="No findings">Try another filter or run a source scan.</Empty> : (
+            <table className="data-table issue-table">
+              <thead><tr>{header('Severity', 'severity')}{header('Vulnerability', 'title')}{header('Category', 'category')}{header('File', 'file')}{header('Status', 'status')}{header('Detected', 'ts')}</tr></thead>
+              <tbody>{list.map((finding) => (
+                <tr key={`${finding.project_id}-${finding.id}`} className={current === finding ? 'selected-row' : ''}
+                  tabIndex="0" onClick={() => openIssue(finding)}
+                  onKeyDown={(event) => event.key === 'Enter' && openIssue(finding)}>
+                  <td><Severity value={finding.severity} /></td>
+                  <td><strong>{finding.guide.title}</strong><small className="cell-sub">{finding.project_name}</small></td>
+                  <td>{finding.category}</td>
+                  <td className="mono">{finding.file}:{finding.line}</td>
+                  <td>{stateOf(finding)}</td>
+                  <td>{when(finding.ts)}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          )}
+        </section>
+        {current
+          ? <Detail key={`${current.project_id}-${current.id}`} finding={current} siblings={siblings}
+            openIssue={openIssue} busy={busy} act={act} />
+          : <Empty title="No finding selected">Select a row to inspect evidence and detection details.</Empty>}
+      </div>
+    </>
   );
 }

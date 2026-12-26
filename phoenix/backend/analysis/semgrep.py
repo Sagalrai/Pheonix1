@@ -107,6 +107,7 @@ def scan(target: Path = TARGET):
             "confidence": confidence,
             "finding_status": "potential",
             "rule_id": canonical_rule_id,
+            "detection_source": "Semgrep",
             "fingerprint": fingerprint,
             "evidence": evidence,
             "root_cause": metadata.get("root_cause", ""),

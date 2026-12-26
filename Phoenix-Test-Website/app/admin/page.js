@@ -5,8 +5,14 @@ import { scenarios } from './scenarios';
 
 export default function Admin() {
   const [d, setD] = useState(null), [msg, setMsg] = useState(''), [edit, setEdit] = useState({});
-  const load = () => api('/api/store/admin').then(setD).catch(() => setD(null));
+  const [demo, setDemo] = useState(false);
+  const load = () => Promise.all([api('/api/store/admin'), api('/api/demo')])
+    .then(([data, activity]) => { setD(data); setDemo(activity.active); })
+    .catch(() => setD(null));
   const change = (body) => api('/api/store/admin', body).then(() => { setMsg('Saved'); setEdit({}); load(); }).catch((e) => setMsg(e.message));
+  const toggleDemo = () => api('/api/demo', { action: demo ? 'stop' : 'start' })
+    .then((activity) => { setDemo(activity.active); setMsg(activity.active ? 'DEMO activity started' : 'DEMO activity stopped'); })
+    .catch((e) => setMsg(e.message));
   // Refresh only after sign-in, so an idle login page does not create access violations.
   useEffect(() => { if (!d) return; const t = setInterval(load, 3000); return () => clearInterval(t); }, [!!d]);
 
@@ -15,8 +21,14 @@ export default function Admin() {
 
   return <main>
     <h2>Store admin</h2>
-    <p>PHOENIX: <b>{d.phoenix ? 'connected' : 'not connected'}</b>. {msg}</p>
+    <p>Phoenix API: <b>{d.phoenix_api_reachable ? 'reachable' : 'not reachable'}</b>. {msg}</p>
     <p>{d.stats.users} users, {d.stats.products} products, {d.stats.orders} orders, ${d.stats.revenue} demo revenue</p>
+    <section className="card" aria-label="Demo activity generator">
+      <h3>DEMO activity</h3>
+      <p>Harmless catalog and order reads are sent through Phoenix monitoring and labelled DEMO.</p>
+      <button onClick={toggleDemo}>{demo ? 'Stop demo activity' : 'Start demo activity'}</button>
+      <span role="status"> {demo ? 'Running' : 'Stopped'}</span>
+    </section>
     {process.env.NODE_ENV === 'development' && <div className="card"><h3>Attack simulation</h3>
       {Object.entries(scenarios).map(([name, fn]) => <button key={name} onClick={() => fn().then(() => { setMsg(`Ran: ${name}`); load(); })}>{name}</button>)}</div>}
     <h3>Security events, logins and activity</h3>

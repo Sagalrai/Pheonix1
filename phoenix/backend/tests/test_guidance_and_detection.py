@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from analysis.playbook import GUIDES, enrich
+from analysis.coverage import CATALOG, get_coverage
 from analysis.semgrep import scan
 from monitoring.log_analyzer import analyze, analyze_failures
 
@@ -15,6 +16,20 @@ def scan_source(source):
 
 
 class DetectionTests(unittest.TestCase):
+    def test_coverage_only_reports_registered_detectors(self):
+        coverage = get_coverage()
+        self.assertEqual(len(CATALOG), 24)
+        self.assertEqual(len(coverage), 24)
+        self.assertTrue(all(item["status"] in {"partial", "unsupported"} for item in coverage))
+        self.assertTrue(all(
+            item["status"] == "unsupported" and not item["detectors"]
+            or item["status"] == "partial" and item["detectors"]
+            for item in coverage
+        ))
+        self.assertIn("Vulnerable dependencies", {
+            item["category"] for item in coverage if item["status"] == "unsupported"
+        })
+
     def test_finds_sql_built_from_strings_without_a_request_object(self):
         found = scan_source(
             "export function login(db, name) {\n"
