@@ -91,6 +91,8 @@ def init():
              details TEXT NOT NULL DEFAULT '',
              rule TEXT,
              finding_id INTEGER,
+             detection_status TEXT NOT NULL DEFAULT 'received',
+             classification TEXT NOT NULL DEFAULT '',
              FOREIGN KEY(project) REFERENCES projects(id) ON DELETE CASCADE)""")
     runtime_event_columns = {c["name"] for c in query("PRAGMA table_info(runtime_events)")}
     if "event_id" not in runtime_event_columns:
@@ -99,6 +101,10 @@ def init():
         query("ALTER TABLE runtime_events ADD COLUMN event_type TEXT NOT NULL DEFAULT 'application'")
     if "finding_id" not in runtime_event_columns:
         query("ALTER TABLE runtime_events ADD COLUMN finding_id INTEGER")
+    if "detection_status" not in runtime_event_columns:
+        query("ALTER TABLE runtime_events ADD COLUMN detection_status TEXT NOT NULL DEFAULT 'received'")
+    if "classification" not in runtime_event_columns:
+        query("ALTER TABLE runtime_events ADD COLUMN classification TEXT NOT NULL DEFAULT ''")
     query(
         """CREATE UNIQUE INDEX IF NOT EXISTS runtime_events_project_event_id
            ON runtime_events(project,event_id) WHERE event_id!=''"""
@@ -121,13 +127,65 @@ def init():
              explanation TEXT NOT NULL,
              remediation TEXT NOT NULL,
              status TEXT NOT NULL DEFAULT 'open'
-                 CHECK(status IN ('open','investigating','resolved','accepted_risk')),
+                 CHECK(status IN ('open','investigating','resolved','false_positive','accepted_risk')),
              simulated INTEGER NOT NULL DEFAULT 0,
              scenario_id TEXT NOT NULL DEFAULT '',
+             category TEXT NOT NULL DEFAULT 'Security Indicator',
+             classification TEXT NOT NULL DEFAULT 'Potential Threat',
+             description TEXT NOT NULL DEFAULT '',
              created_at REAL NOT NULL,
              updated_at REAL NOT NULL,
              UNIQUE(project,fingerprint),
              FOREIGN KEY(project) REFERENCES projects(id) ON DELETE CASCADE)""")
+    runtime_finding_columns = {c["name"] for c in query("PRAGMA table_info(runtime_findings)")}
+    for name, definition in {
+        "category": "TEXT NOT NULL DEFAULT 'Security Indicator'",
+        "classification": "TEXT NOT NULL DEFAULT 'Potential Threat'",
+        "description": "TEXT NOT NULL DEFAULT ''",
+    }.items():
+        if name not in runtime_finding_columns:
+            query(f"ALTER TABLE runtime_findings ADD COLUMN {name} {definition}")
+    runtime_status_schema = query(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='runtime_findings'"
+    )[0]["sql"]
+    if "false_positive" not in runtime_status_schema.lower():
+        query("ALTER TABLE runtime_findings RENAME TO runtime_findings_old")
+        query("""CREATE TABLE runtime_findings(
+             id INTEGER PRIMARY KEY,
+             project TEXT NOT NULL,
+             fingerprint TEXT NOT NULL,
+             title TEXT NOT NULL,
+             severity TEXT NOT NULL,
+             confidence TEXT NOT NULL,
+             analysis_type TEXT NOT NULL DEFAULT 'heuristic',
+             rule TEXT NOT NULL,
+             route TEXT NOT NULL DEFAULT '',
+             event_ids TEXT NOT NULL DEFAULT '[]',
+             first_seen REAL NOT NULL,
+             last_seen REAL NOT NULL,
+             observation_count INTEGER NOT NULL DEFAULT 0,
+             explanation TEXT NOT NULL,
+             remediation TEXT NOT NULL,
+             status TEXT NOT NULL DEFAULT 'open'
+                 CHECK(status IN ('open','investigating','resolved','false_positive','accepted_risk')),
+             simulated INTEGER NOT NULL DEFAULT 0,
+             scenario_id TEXT NOT NULL DEFAULT '',
+             category TEXT NOT NULL DEFAULT 'Security Indicator',
+             classification TEXT NOT NULL DEFAULT 'Potential Threat',
+             description TEXT NOT NULL DEFAULT '',
+             created_at REAL NOT NULL,
+             updated_at REAL NOT NULL,
+             UNIQUE(project,fingerprint),
+             FOREIGN KEY(project) REFERENCES projects(id) ON DELETE CASCADE)""")
+        query("""INSERT INTO runtime_findings(
+             id,project,fingerprint,title,severity,confidence,analysis_type,rule,route,event_ids,
+             first_seen,last_seen,observation_count,explanation,remediation,status,simulated,
+             scenario_id,category,classification,description,created_at,updated_at)
+             SELECT id,project,fingerprint,title,severity,confidence,analysis_type,rule,route,event_ids,
+                    first_seen,last_seen,observation_count,explanation,remediation,status,simulated,
+                    scenario_id,category,classification,description,created_at,updated_at
+             FROM runtime_findings_old""")
+        query("DROP TABLE runtime_findings_old")
     query("CREATE INDEX IF NOT EXISTS runtime_findings_project_status ON runtime_findings(project,status,last_seen DESC)")
     query("""CREATE TABLE IF NOT EXISTS source_connections(
              project TEXT PRIMARY KEY,

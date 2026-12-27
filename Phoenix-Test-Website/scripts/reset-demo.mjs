@@ -1,5 +1,14 @@
-// Puts the deliberate SQL injection back into lib/auth.mjs so the demo can be run again.
-import { copyFileSync } from 'node:fs';
+import { access, readFile } from 'node:fs/promises';
 
-copyFileSync(new URL('../test/fixtures/auth.vulnerable.mjs', import.meta.url), new URL('../lib/auth.mjs', import.meta.url));
-console.log('lib/auth.mjs is vulnerable again. Scan the project in Phoenix.');
+const authPath = new URL('../lib/auth.mjs', import.meta.url);
+const fixturePath = new URL('../security-fixtures/catalog.mjs', import.meta.url);
+const [auth, fixture] = await Promise.all([
+  readFile(authPath, 'utf8'),
+  access(fixturePath).then(() => true),
+]);
+
+if (!auth.includes('WHERE username = ? AND password_hash = ?') || !fixture) {
+  throw new Error('The safe demo authentication or isolated security fixture is missing.');
+}
+
+console.log('Demo security fixtures are ready. Production authentication was not changed.');

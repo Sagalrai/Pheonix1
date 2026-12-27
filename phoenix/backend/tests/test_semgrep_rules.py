@@ -71,17 +71,37 @@ export function safeLookup(db, req) {
 export function safeRender(element, req) {
   element.textContent = req.body.name;
 }
+
+export function updateProfile(user, req) {
+  Object.assign(user, req.body);
+}
+
+export function addUnthrottledRoute(router, handler) {
+  router.post("/fixture-only", handler);
+}
+
+export const headerPolicy = helmet({ contentSecurityPolicy: false });
+
+export function returnError(res, error) {
+  return res.status(500).send(error.message);
+}
+
+export function parseQuantity(req) {
+  return Number(req.body.quantity);
+}
+
+import serializer from "node-serialize";
 """
 
 
 class SemgrepRuleTests(unittest.TestCase):
     def test_scans_real_local_demo_fixture_with_exact_project_relative_location(self):
         website = Path(__file__).resolve().parents[3] / "Phoenix-Test-Website"
-        fixture = website / "lib/auth.mjs"
+        fixture = website / "security-fixtures/catalog.mjs"
         source_lines = fixture.read_text().splitlines()
         expected_line = next(
             index for index, line in enumerate(source_lines, start=1)
-            if "const sql = `SELECT id, username FROM users" in line
+            if "const sql = `SELECT id FROM users" in line
         )
 
         findings = scan(website)
@@ -92,7 +112,7 @@ class SemgrepRuleTests(unittest.TestCase):
         ]
         self.assertEqual(len(sql_findings), 1)
         finding = sql_findings[0]
-        self.assertEqual(finding["file"], "lib/auth.mjs")
+        self.assertEqual(finding["file"], "security-fixtures/catalog.mjs")
         self.assertEqual(finding["line"], expected_line)
         self.assertEqual(finding["line_end"], expected_line)
         self.assertEqual(finding["detection_source"], "Semgrep")
@@ -123,6 +143,12 @@ class SemgrepRuleTests(unittest.TestCase):
             "Sensitive Information Exposure",
             "Insecure Session Management",
             "Insecure File Upload",
+            "Mass Assignment",
+            "Missing Rate Limiting",
+            "Missing Security Headers",
+            "Improper Error Handling",
+            "Weak Input Validation",
+            "Vulnerable Dependencies",
         }
         self.assertTrue(expected <= categories, expected - categories)
         self.assertTrue(all(finding["finding_status"] == "potential" for finding in findings))

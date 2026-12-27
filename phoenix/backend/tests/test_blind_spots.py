@@ -123,7 +123,7 @@ class BlindSpotTests(unittest.TestCase):
         self.assertEqual(self.client.get("/coverage").status_code, 401)
         response = self.client.get("/coverage", headers=self.headers)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(len(response.json()), 24)
+        self.assertEqual(len(response.json()), 25)
 
 
 if __name__ == "__main__":

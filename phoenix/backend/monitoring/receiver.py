@@ -138,6 +138,15 @@ def receive_runtime_event(event: RuntimeEvent, authorization: str = Header("")):
                 "suspicious": bool(detection),
                 "rule": detection["rule"] if detection else None,
                 "finding_id": detection["finding_id"] if detection else None,
+                "detection_status": (
+                    "finding_updated" if detection else "processed"
+                ),
+                "finding_action": "updated" if detection else None,
+                "classification": detection["classification"] if detection else None,
+                "category": detection["category"] if detection else None,
+                "confidence": detection["confidence"] if detection else None,
+                "severity": detection["severity"] if detection else None,
+                "explanation": detection["explanation"] if detection else None,
                 **({"observation_count": detection["observation_count"]} if detection else {}),
             }
     now = time.time()
@@ -146,8 +155,9 @@ def receive_runtime_event(event: RuntimeEvent, authorization: str = Header("")):
     source = redact(event.source)[:100]
     event_db_id = query(
         """INSERT INTO runtime_events(
-               project,ts,event_id,event_type,source,category,severity,message,details
-           ) VALUES(?,?,?,?,?,?,?,?,?)""",
+               project,ts,event_id,event_type,source,category,severity,message,details,
+               detection_status
+           ) VALUES(?,?,?,?,?,?,?,?,?,'received')""",
         (project, now, event.event_id, event.event_type, source, event.category,
          event.severity, message, details),
     )
@@ -158,7 +168,23 @@ def receive_runtime_event(event: RuntimeEvent, authorization: str = Header("")):
              (SELECT id FROM runtime_events WHERE project=? ORDER BY id DESC LIMIT 5000)""",
         (project, project),
     )
+    query(
+        """UPDATE runtime_events SET detection_status='processing'
+           WHERE id=? AND project=?""",
+        (event_db_id, project),
+    )
     detection = analyze_runtime_event(project, event_db_id)
+    detection_status = (
+        "finding_created" if detection and detection["created"]
+        else "finding_updated" if detection
+        else "processed"
+    )
+    classification = detection["classification"] if detection else ""
+    query(
+        """UPDATE runtime_events SET detection_status=?,classification=?
+           WHERE id=? AND project=?""",
+        (detection_status, classification, event_db_id, project),
+    )
     return {
         "ok": True,
         "received_at": now,
@@ -166,5 +192,12 @@ def receive_runtime_event(event: RuntimeEvent, authorization: str = Header("")):
         "suspicious": bool(detection),
         "rule": detection["rule"] if detection else None,
         "finding_id": detection["finding_id"] if detection else None,
+        "detection_status": detection_status,
+        "finding_action": ("created" if detection["created"] else "updated") if detection else None,
+        "classification": detection["classification"] if detection else None,
+        "category": detection["category"] if detection else None,
+        "confidence": detection["confidence"] if detection else None,
+        "severity": detection["severity"] if detection else None,
+        "explanation": detection["explanation"] if detection else None,
         **({"observation_count": detection["observation_count"]} if detection else {}),
     }

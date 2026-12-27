@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { when } from '../lib';
 import { Empty } from '../ui';
 
@@ -14,10 +14,13 @@ const label = (value) => ({
 }[value] || value || 'Not connected');
 
 const SEVERITIES = ['critical', 'high', 'medium', 'low'];
-const STATUSES = ['open', 'investigating', 'resolved', 'accepted_risk'];
+const STATUSES = ['open', 'investigating', 'resolved', 'false_positive', 'accepted_risk'];
 
-export default function Monitoring({ projects, states, go, act, busy }) {
+export default function Monitoring({ projects, states, go, act, busy, api }) {
   const [selectedId, setSelectedId] = useState(null);
+  const [activity, setActivity] = useState([]);
+  const [activityError, setActivityError] = useState('');
+  const [activityLoading, setActivityLoading] = useState(true);
   const active = projects.filter((project) => project.runtime_status === 'connected').length;
   const findings = useMemo(() => projects.flatMap((project) => (
     (states[project.id]?.runtime_findings || []).map((finding) => ({
@@ -34,24 +37,144 @@ export default function Monitoring({ projects, states, go, act, busy }) {
   ]));
   const newCount = findings.filter((finding) => finding.first_seen >= Date.now() / 1000 - 86400).length;
   const statusText = (status) => status.replaceAll('_', ' ');
+  const refreshActivity = useCallback(async () => {
+    if (!projects.length) {
+      setActivity([]);
+      setActivityLoading(false);
+      return;
+    }
+    try {
+      const results = await Promise.all(projects.map(async (project) => ({
+        project,
+        response: await api(`/projects/${project.id}/runtime/events?limit=50`),
+      })));
+      setActivity(results.flatMap(({ project, response }) => (
+        (response.events || []).map((event) => ({ ...event, project_id: project.id, project_name: project.name }))
+      )).sort((a, b) => b.ts - a.ts || b.id - a.id).slice(0, 60));
+      setActivityError('');
+    } catch (error) {
+      setActivityError(error.message || 'Live runtime activity could not be refreshed.');
+    } finally {
+      setActivityLoading(false);
+    }
+  }, [api, projects]);
+
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      if (!active || document.hidden) return;
+      await refreshActivity();
+    };
+    load();
+    const timer = setInterval(load, 1500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [refreshActivity]);
 
   return (
     <>
       <section className="page-heading">
-        <div><h1>Threat monitoring</h1><p>{active} of {projects.length} runtime agents online · {open.length} active threats</p></div>
+        <div><h1>Threat monitoring</h1><p>{active} of {projects.length} runtime agents online · {open.length} active runtime findings</p></div>
         <button className="btn" onClick={() => go('Log Inspection')}>Open logs</button>
       </section>
 
       <section className="runtime-threat-summary" aria-label="Runtime threat summary">
-        <div><span>Active threats</span><strong>{open.length}</strong></div>
+        <div><span>Active runtime findings</span><strong>{open.length}</strong></div>
         <div><span>New suspicious activity · 24h</span><strong>{newCount}</strong></div>
         {SEVERITIES.map((severity) => (
           <div key={severity}><span className={`severity-label ${severity}`}>{severity}</span><strong>{counts[severity]}</strong></div>
         ))}
       </section>
 
+      <section className="section-block live-activity-section" aria-label="Live security activity">
+        <div className="section-title">
+          <div><h2>Live security activity</h2><p className="muted">Runtime telemetry only · source-code findings are in Findings</p></div>
+          <span className="live-activity-indicator"><i className="live-dot" />Polling every 1.5 seconds</span>
+        </div>
+        {activityError && <div className="notice bad" role="alert">{activityError}</div>}
+        {activityLoading && activity.length === 0
+          ? <Empty title="Loading runtime activity">Fetching persisted events from Phoenix.</Empty>
+          : activity.length === 0
+            ? <Empty title="No runtime events received">Website telemetry and simulator events will appear here after Phoenix stores them.</Empty>
+            : (
+              <ol className="live-activity-list">
+                {activity.map((event) => {
+                  const simulated = event.activity_kind === 'simulated_security_event';
+                  const behavioral = event.finding_classification === 'Unusual Activity';
+                  const detected = Boolean(event.rule);
+                  const findingAvailable = Boolean(event.finding_id);
+                  const processing = event.detection_status === 'received';
+                  const evidence = (() => {
+                    try {
+                      return JSON.parse(event.details || '{}');
+                    } catch {
+                      return {};
+                    }
+                  })();
+                  const stages = [
+                    { label: 'Event received', complete: true },
+                    { label: processing ? 'Detection processing' : 'Detection processed', complete: !processing, active: processing },
+                    {
+                      label: detected ? 'Suspicious indicator identified' : 'No indicator matched',
+                      complete: !processing,
+                    },
+                    {
+                      label: findingAvailable
+                        ? event.detection_status === 'finding_created'
+                          ? 'Finding created'
+                          : event.detection_status === 'finding_associated' ? 'Finding associated' : 'Finding updated'
+                        : 'No finding created',
+                      complete: findingAvailable,
+                    },
+                    { label: 'Investigation available', complete: findingAvailable },
+                  ];
+                  return (
+                    <li className="live-activity-card" key={`${event.project_id}-${event.id}`}>
+                      <div className="live-activity-card-heading">
+                        <time>{when(event.ts)}</time>
+                        <span className={`activity-kind ${simulated ? 'simulated' : behavioral ? 'behavioral' : 'website'}`}>
+                          {simulated ? 'Simulated security event' : behavioral ? 'Behavioral anomaly' : event.activity_kind === 'website_telemetry' ? 'Website telemetry' : 'Runtime telemetry'}
+                        </span>
+                        <span>{event.project_name}</span>
+                      </div>
+                      <p className="live-activity-message">{event.message}</p>
+                      <div className="live-activity-meta">
+                        <span>Source: {event.source}</span>
+                        <span>Scenario: {evidence.scenario_id || '—'}</span>
+                        <span>Route: {evidence.affected_route || evidence.path || '—'}</span>
+                        <span>Rule: {event.rule || 'No rule matched'}</span>
+                        {event.finding_classification && <span>Classification: {event.finding_classification}</span>}
+                      </div>
+                      <ol className="activity-stages" aria-label="Detection progress">
+                        {stages.map((stage) => (
+                          <li
+                            key={stage.label}
+                            className={`${stage.complete ? 'complete' : ''} ${stage.active ? 'active' : ''}`}
+                          >
+                            <span aria-hidden="true">{stage.complete ? 'OK' : stage.active ? '...' : '-'}</span>{stage.label}
+                          </li>
+                        ))}
+                      </ol>
+                      <div className="live-activity-actions">
+                        <span>
+                          {event.rule ? `${event.finding_severity || event.severity} severity · ${event.finding_confidence || 'unknown'} confidence` : 'No detection finding'}
+                        </span>
+                        {findingAvailable && (
+                          <button className="link" onClick={() => setSelectedId(event.finding_id)}>Open finding #{event.finding_id}</button>
+                        )}
+                        <button className="link" onClick={() => go('Log Inspection')}>Inspect event evidence</button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+      </section>
+
       <section className="section-block runtime-threat-section">
-        <div className="section-title"><h2>Detection timeline</h2><span className="muted">{findings.length} persisted findings</span></div>
+        <div className="section-title"><h2>Runtime findings</h2><span className="muted">{findings.length} persisted findings · simulated indicators are not confirmed attacks</span></div>
         {open.length === 0 ? <Empty title="No active threats">Phoenix has not correlated any suspicious runtime activity yet.</Empty> : (
           <div className="runtime-threat-layout">
             <div className="runtime-finding-list" aria-label="Active runtime findings">
@@ -85,6 +208,7 @@ export default function Monitoring({ projects, states, go, act, busy }) {
                   <div><dt>Project</dt><dd>{selected.project_name}</dd></div>
                   <div><dt>Affected route</dt><dd>{selected.route || '—'}</dd></div>
                   <div><dt>Observations</dt><dd>{selected.observation_count}</dd></div>
+                  <div><dt>Classification</dt><dd>{selected.classification}</dd></div>
                   <div><dt>Confidence</dt><dd>{selected.confidence}</dd></div>
                   <div><dt>Analysis</dt><dd>{selected.analysis_type === 'statistical_anomaly' ? 'Statistical anomaly · baseline established' : 'Heuristic rule'}</dd></div>
                   {selected.scenario_id && <div><dt>Scenario</dt><dd>{selected.scenario_id}</dd></div>}

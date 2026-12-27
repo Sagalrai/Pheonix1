@@ -267,6 +267,7 @@ pre {
 .finding-facts dt { color: var(--muted); font-size: 9px; text-transform: uppercase; }
 .finding-facts dd { margin: 4px 0 0; overflow-wrap: anywhere; font-size: 11px; }
 .finding-code { padding: 8px 0; }
+.source-location-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 .finding-code-line { display: block; min-height: 1.55em; padding: 0 10px; }
 .finding-code-line.matched { color: #ffe1a6; background: #493b21; box-shadow: inset 3px 0 var(--warn); }
 .finding-code-number { display: inline-block; width: 42px; margin-right: 12px; color: var(--faint); text-align: right; user-select: none; }
@@ -373,6 +374,25 @@ pre {
 .runtime-finding-detail p { color: #c4cfcc; font-size: 11px; }
 .runtime-finding-detail .runtime-rule { color: var(--muted); font: 10px ui-monospace, 'SF Mono', Menlo, Consolas, monospace; }
 .simulation-label { margin: 11px 0 0; color: var(--warn) !important; font-size: 9px !important; font-weight: 600; letter-spacing: .04em; }
+.live-activity-section { margin-bottom: 24px; }
+.live-activity-indicator { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 10px; white-space: nowrap; }
+.live-activity-list { display: grid; gap: 8px; max-height: 580px; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.live-activity-card { min-width: 0; padding: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 4px; }
+.live-activity-card-heading, .live-activity-meta, .live-activity-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; }
+.live-activity-card-heading { color: var(--muted); font-size: 10px; }
+.live-activity-card-heading time { color: #b6c1be; font-variant-numeric: tabular-nums; }
+.activity-kind { padding: 2px 6px; border: 1px solid var(--line-strong); border-radius: 3px; font-size: 9px; text-transform: uppercase; }
+.activity-kind.simulated { color: var(--warn); border-color: #67532a; background: #30291c; }
+.activity-kind.behavioral { color: #f0a170; border-color: #68432f; background: #30231c; }
+.activity-kind.website { color: var(--accent); border-color: #35523d; background: #1c2922; }
+.live-activity-message { margin: 8px 0; color: var(--ink); font-size: 11px; overflow-wrap: anywhere; }
+.live-activity-meta { color: var(--muted); font: 9px ui-monospace, 'SF Mono', Menlo, Consolas, monospace; }
+.activity-stages { display: flex; flex-wrap: wrap; gap: 5px 12px; margin: 10px 0; padding: 0; list-style: none; }
+.activity-stages li { display: flex; align-items: center; gap: 4px; color: var(--faint); font-size: 9px; }
+.activity-stages li.complete { color: var(--good); }
+.activity-stages li.active { color: var(--warn); }
+.live-activity-actions { justify-content: flex-end; color: var(--muted); font-size: 9px; }
+.live-activity-actions > span { margin-right: auto; }
 .runtime-evidence-list { display: grid; gap: 0; max-height: 260px; overflow: auto; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
 .runtime-evidence-list li { display: grid; gap: 4px; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 10px; }
 .runtime-evidence-list time, .runtime-evidence-list small { color: var(--muted); font-size: 9px; }

@@ -32,20 +32,23 @@ PHOENIX_PROJECT_TOKEN=the-one-time-project-token
 
 The website's Node.js server reports page visits, API responses, searches, and failures. Storefront interactions, customer/admin login outcomes, checkout, and admin actions are recorded as structured events. Phoenix receives only the event type, route, HTTP status, and safe action metadata; credentials, cookies, payment data, and request bodies are not sent. The agent retries temporary ingestion failures using a stable event ID, and the dashboard polls for new events.
 
-## Deliberately vulnerable source
+## Static security fixtures
 
-`lib/auth.mjs` is the only deliberately vulnerable website source file. Its SQL query
-interpolates the username and password hash into SQL text. Phoenix's local Semgrep rule
-`phoenix.sql-string-building` reports the exact matched line and source snippet. No other
-vulnerable behavior is added to the running demo website; other security categories are
-covered by isolated Semgrep rule tests, not by executable website routes.
+The normal storefront authentication in `lib/auth.mjs` uses parameterized SQL and
+remains safe. The isolated `security-fixtures/catalog.mjs` file contains recognizable
+patterns across SQL injection, XSS, command injection, traversal, SSRF, unsafe
+deserialization, upload validation, authentication, sessions, IDOR, CORS, sensitive
+data, mass assignment, error handling, rate limiting, security headers, dependency
+use, and input validation. Phoenix scans this file for real source matches and records
+their exact paths, lines, snippets, rules, and remediation. The shop never imports or
+executes it; see `security-fixtures/README.md`.
 
 Phoenix's source scan uses deterministic local rules. AI finding analysis and AI-generated
 repairs are disabled. The demo fixture is not a request to test against external services.
-Reset it explicitly:
+Verify the fixtures and confirm production authentication has not been overwritten:
 
 ```bash
 npm run demo:reset
 ```
 
-Run this demo only on loopback. Do not expose the known-vulnerable authentication path publicly.
+Run this demo on loopback. Never import or serve the static security fixture.

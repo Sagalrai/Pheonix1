@@ -19,7 +19,7 @@ RULES = {
         "title": "Repeated authentication failures",
         "threshold": 4,
         "severity": "high",
-        "explanation": "Phoenix noticed repeated authentication failures against the same account.",
+        "explanation": "Phoenix noticed failed-login activity against this account.",
         "remediation": "Apply per-account and per-source rate limits, temporary lockouts, and multifactor authentication.",
     },
     "sql-injection": {
@@ -27,7 +27,7 @@ RULES = {
         "title": "Database-input indicators",
         "threshold": 2,
         "severity": "high",
-        "explanation": "Phoenix identified multiple database-input indicators affecting the same endpoint.",
+        "explanation": "Phoenix identified a database-input indicator affecting this endpoint.",
         "remediation": "Use parameterized queries, validate input types, and avoid constructing SQL from user-controlled text.",
     },
     "xss": {
@@ -35,7 +35,7 @@ RULES = {
         "title": "Cross-site scripting indicators",
         "threshold": 2,
         "severity": "high",
-        "explanation": "Phoenix noticed repeated markup or output-encoding indicators affecting an endpoint.",
+        "explanation": "Phoenix noticed a markup or output-encoding indicator affecting this endpoint.",
         "remediation": "Treat user input as text, encode output for its rendering context, and deploy a restrictive Content Security Policy.",
     },
     "path-traversal": {
@@ -43,7 +43,7 @@ RULES = {
         "title": "Path traversal indicators",
         "threshold": 2,
         "severity": "high",
-        "explanation": "Phoenix noticed repeated path-boundary indicators on the same endpoint.",
+        "explanation": "Phoenix noticed a path-boundary indicator on this endpoint.",
         "remediation": "Normalize and constrain file paths to an approved directory, and reject traversal segments.",
     },
     "api-abuse": {
@@ -51,7 +51,7 @@ RULES = {
         "title": "Unusual API request frequency",
         "threshold": 3,
         "severity": "medium",
-        "explanation": "Phoenix observed an unusual burst of API request-frequency indicators.",
+        "explanation": "Phoenix received an API request-frequency anomaly indicator.",
         "remediation": "Set per-route and per-identity quotas, apply burst limits, and alert on sustained threshold violations.",
     },
     "idor-bola": {
@@ -59,7 +59,7 @@ RULES = {
         "title": "IDOR/BOLA authorization failures",
         "threshold": 2,
         "severity": "high",
-        "explanation": "Phoenix noticed repeated authorization failures involving protected resources.",
+        "explanation": "Phoenix noticed an authorization-failure indicator involving a protected resource.",
         "remediation": "Enforce object-level authorization on every request using the authenticated principal and resource ownership.",
     },
     "privilege-escalation": {
@@ -67,7 +67,7 @@ RULES = {
         "title": "Privilege escalation indicators",
         "threshold": 2,
         "severity": "high",
-        "explanation": "Phoenix observed repeated denied attempts to cross a privileged role boundary.",
+        "explanation": "Phoenix observed a denied attempt to cross a privileged role boundary.",
         "remediation": "Authorize privileged actions server-side, deny by default, and audit role changes.",
     },
     "suspicious-upload": {
@@ -75,7 +75,7 @@ RULES = {
         "title": "Suspicious file upload metadata",
         "threshold": 2,
         "severity": "medium",
-        "explanation": "Phoenix observed repeated file-upload validation anomalies.",
+        "explanation": "Phoenix observed a file-upload validation anomaly.",
         "remediation": "Allowlist file types, validate content and size, rename stored files, and keep uploads outside executable paths.",
     },
     "traffic-anomaly": {
@@ -83,13 +83,14 @@ RULES = {
         "title": "Unusual traffic pattern",
         "threshold": 3,
         "severity": "medium",
-        "explanation": "Phoenix observed a burst of unusual traffic-pattern indicators.",
+        "explanation": "Phoenix received an unusual traffic-pattern indicator.",
         "remediation": "Baseline normal request rates, alert on deviations, and validate upstream rate-limiting and capacity controls.",
     },
 }
 
 EVENT_RULES = {
     "failed_login": "brute-force",
+    "login_failure": "brute-force",
     "database_input_indicator": "sql-injection",
     "input_validation_indicator": "xss",
     "path_access_indicator": "path-traversal",
@@ -115,6 +116,16 @@ def _signal(event):
     event_type = str(details.get("event_type", "")).lower()
     if scenario in RULES:
         return scenario
+    status = details.get("status")
+    if event_type == "admin_login" and isinstance(status, int) and status >= 400:
+        return "brute-force"
+    if (
+        event["category"] == "authentication_failure"
+        and isinstance(status, int)
+        and status in {401, 403}
+        and "login" in str(details.get("path", "")).lower()
+    ):
+        return "brute-force"
     if event_type in EVENT_RULES:
         return EVENT_RULES[event_type]
     indicator = analyze(unquote(f"{event['message']} {event['details']}"))
@@ -347,15 +358,18 @@ def _request_burst(event):
 
 
 def _persist(project, fingerprint, rule, title, severity, confidence, analysis_type,
-             route, events, explanation, remediation, simulated, scenario_id):
+             route, events, explanation, remediation, simulated, scenario_id,
+             category="Security Indicator", classification="Potential Threat",
+             description=""):
     event_ids = sorted({row["id"] for row in events})
     timestamps = [row["ts"] for row in events]
     now = max(timestamps)
     ids_json = json.dumps(event_ids)
     existing = query(
-        "SELECT id,status,event_ids FROM runtime_findings WHERE project=? AND fingerprint=?",
+        "SELECT id,event_ids FROM runtime_findings WHERE project=? AND fingerprint=?",
         (project, fingerprint),
     )
+    created = not existing
     if existing:
         finding_id = existing[0]["id"]
         current_ids = set(json.loads(existing[0]["event_ids"]))
@@ -364,13 +378,15 @@ def _persist(project, fingerprint, rule, title, severity, confidence, analysis_t
             """UPDATE runtime_findings SET title=?,severity=?,confidence=?,analysis_type=?,
                    route=?,event_ids=?,first_seen=MIN(first_seen,?),last_seen=MAX(last_seen,?),
                    observation_count=?,explanation=?,remediation=?,simulated=?,
-                   scenario_id=?,status=CASE WHEN status IN ('resolved','accepted_risk')
+                   scenario_id=?,category=?,classification=?,description=?,
+                   status=CASE WHEN status IN ('resolved','accepted_risk','false_positive')
                        THEN 'open' ELSE status END,updated_at=?
                WHERE id=? AND project=?""",
             (
                 title, severity, confidence, analysis_type, route, json.dumps(event_ids),
                 min(timestamps), max(timestamps), len(event_ids), explanation, remediation,
-                int(simulated), scenario_id, now, finding_id, project,
+                int(simulated), scenario_id, category, classification, description,
+                now, finding_id, project,
             ),
         )
     else:
@@ -378,20 +394,23 @@ def _persist(project, fingerprint, rule, title, severity, confidence, analysis_t
             """INSERT INTO runtime_findings(
                    project,fingerprint,title,severity,confidence,analysis_type,rule,route,
                    event_ids,first_seen,last_seen,observation_count,explanation,remediation,
-                   status,simulated,scenario_id,created_at,updated_at
-               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?,?,?)""",
+                   status,simulated,scenario_id,category,classification,description,created_at,updated_at
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?,?,?,?,?,?)""",
             (
                 project, fingerprint, title, severity, confidence, analysis_type, rule,
                 route, ids_json, min(timestamps), max(timestamps), len(event_ids),
-                explanation, remediation, int(simulated), scenario_id, now, now,
+                explanation, remediation, int(simulated), scenario_id, category,
+                classification, description, now, now,
             ),
         )
     placeholders = ",".join("?" for _ in event_ids)
     query(
-        f"UPDATE runtime_events SET rule=?,finding_id=? WHERE id IN ({placeholders}) AND project=?",
-        (rule, finding_id, *event_ids, project),
+        f"""UPDATE runtime_events
+            SET rule=?,finding_id=?,classification=?,detection_status='finding_associated'
+            WHERE id IN ({placeholders}) AND project=?""",
+        (rule, finding_id, classification, *event_ids, project),
     )
-    return finding_id, len(event_ids)
+    return finding_id, len(event_ids), created
 
 
 def analyze_runtime_event(project, event_id):
@@ -407,27 +426,39 @@ def analyze_runtime_event(project, event_id):
     for alert in (_request_burst(event), _error_burst(event)):
         if alert:
             group_key = f"{project}:{alert['signal']}:{alert['route']}"
-            finding_id, count = _persist(
+            finding_id, count, created = _persist(
                 project, group_key, alert["rule"], alert["title"],
                 alert["severity"], alert["confidence"], alert["analysis_type"],
                 alert["route"], alert["events"], alert["explanation"],
                 alert["remediation"], alert["simulated"], alert["scenario_id"],
+                category="Unusual Activity",
+                classification="Unusual Activity",
+                description=alert["explanation"],
             )
-            return {"finding_id": finding_id, "rule": alert["rule"], "observation_count": count}
+            return {
+                "finding_id": finding_id,
+                "rule": alert["rule"],
+                "observation_count": count,
+                "created": created,
+                "category": "Unusual Activity",
+                "classification": "Unusual Activity",
+                "confidence": alert["confidence"],
+                "severity": alert["severity"],
+                "explanation": alert["explanation"],
+            }
 
     signal = _signal(event)
     if not signal:
         return None
     spec = RULES[signal]
     events = _correlated_events(event)
-    if len(events) < spec["threshold"]:
-        return None
     details = _metadata(event)
     scenario_id = str(details.get("scenario_id", ""))
     simulated = any(_is_simulated(row) for row in events)
+    if signal == "brute-force" and not simulated and len(events) < spec["threshold"]:
+        return None
     if simulated:
-        simulation_id = str(details.get("simulation_id", ""))
-        fingerprint = f"{project}:simulated:{scenario_id}:{simulation_id}"
+        fingerprint = f"{project}:simulated:{scenario_id or event['source']}"
         explanation = f"{spec['explanation']} These are explicitly labeled simulated observations, not confirmed attacks."
     else:
         route = _route_for(events)
@@ -435,9 +466,32 @@ def analyze_runtime_event(project, event_id):
         fingerprint = f"{project}:{spec['rule']}:{route}:{source}"
         explanation = spec["explanation"]
     route = _route_for(events)
-    finding_id, count = _persist(
+    confidence = "high" if len(events) >= spec["threshold"] else "medium" if len(events) >= 2 else "low"
+    classification = "Potential Threat"
+    category = {
+        "sql-injection": "SQL Injection",
+        "xss": "Cross-Site Scripting",
+        "path-traversal": "Path Traversal",
+        "brute-force": "Authentication",
+        "idor-bola": "Broken Access Control",
+        "privilege-escalation": "Privilege Escalation",
+        "suspicious-upload": "Suspicious Upload",
+        "api-abuse": "Unusual API Activity",
+        "traffic-anomaly": "Unusual Traffic",
+    }.get(signal, "Security Indicator")
+    finding_id, count, created = _persist(
         project, fingerprint, spec["rule"], spec["title"], spec["severity"],
-        "medium", "heuristic", route, events, explanation, spec["remediation"],
-        simulated, scenario_id,
+        confidence, "heuristic", route, events, explanation, spec["remediation"],
+        simulated, scenario_id, category, classification, explanation,
     )
-    return {"finding_id": finding_id, "rule": spec["rule"], "observation_count": count}
+    return {
+        "finding_id": finding_id,
+        "rule": spec["rule"],
+        "observation_count": count,
+        "created": created,
+        "category": category,
+        "classification": classification,
+        "confidence": confidence,
+        "severity": spec["severity"],
+        "explanation": explanation,
+    }

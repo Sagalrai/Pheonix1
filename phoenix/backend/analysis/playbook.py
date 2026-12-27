@@ -149,6 +149,48 @@ GUIDES = {
         ["Use the crypto module."],
         "const token = randomBytes(32).toString('hex');",
         "Confirm Math.random is not used for anything secret."),
+    "phoenix.mass-assignment": _g(
+        "Mass assignment",
+        "Request-controlled fields are copied onto a model without an explicit allowlist.",
+        "A model update that accepts the complete request body",
+        ["Select editable properties explicitly.", "Validate each value.", "Authorize sensitive fields separately."],
+        "db.update(id, { displayName: validatedDisplayName });",
+        "Submit an unexpected field and confirm that it cannot change the stored model."),
+    "phoenix.route-without-rate-limit": _g(
+        "Missing rate limiting",
+        "A state-changing route declaration does not show a visible rate-limit middleware.",
+        "A route configured without a per-identity request quota",
+        ["Apply a per-route and per-identity limiter.", "Set burst and sustained limits.", "Monitor rejections."],
+        "router.post(path, rateLimit(policy), handler);",
+        "Review the complete route chain and verify limits under normal and burst traffic."),
+    "phoenix.disabled-content-security-policy": _g(
+        "Missing security header policy",
+        "The security-header configuration explicitly disables Content Security Policy.",
+        "A browser response without an intended Content Security Policy",
+        ["Enable CSP.", "Start with a restrictive policy and refine required sources.", "Verify deployed response headers."],
+        "helmet({ contentSecurityPolicy: { directives: policy } });",
+        "Inspect the deployed response headers and confirm the intended policy is present."),
+    "phoenix.improper-error-response": _g(
+        "Improper error handling",
+        "An internal exception message is sent directly to the caller.",
+        "An HTTP error response containing internal exception details",
+        ["Return a generic error message.", "Log diagnostic details server-side with access controls.", "Avoid logging secrets."],
+        "return res.status(500).send('Request could not be completed');",
+        "Trigger a controlled application error and verify the response does not reveal internals."),
+    "phoenix.weak-input-validation": _g(
+        "Weak input validation",
+        "Converting request input to a number does not establish that the value is finite or within an allowed range.",
+        "A parsed number used without a business-range check",
+        ["Check that the value is finite.", "Enforce explicit lower and upper bounds.", "Validate business constraints before use."],
+        "const quantity = Number(input);\nif (!Number.isInteger(quantity) || quantity < 1 || quantity > MAX_QUANTITY) throw new Error('Invalid quantity');",
+        "Test missing, malformed, out-of-range, and boundary values."),
+    "phoenix.unsafe-serializer-dependency": _g(
+        "Unsafe deserialization dependency",
+        "The imported serializer can interpret serialized input as live object state.",
+        "Importing a general-purpose serializer for untrusted records",
+        ["Remove the unsafe serializer.", "Use JSON parsing.", "Validate data against an explicit schema."],
+        "const record = schema.parse(JSON.parse(input));",
+        "Review imports and ensure externally supplied serialized values are treated as data."),
 }
 
 GUIDES["phoenix.sql-string-building"] = GUIDES["phoenix.sql-injection"]

@@ -18,17 +18,24 @@ def scan_source(source):
 class DetectionTests(unittest.TestCase):
     def test_coverage_only_reports_registered_detectors(self):
         coverage = get_coverage()
-        self.assertEqual(len(CATALOG), 24)
-        self.assertEqual(len(coverage), 24)
+        self.assertEqual(len(CATALOG), 25)
+        self.assertEqual(len(coverage), 25)
         self.assertTrue(all(item["status"] in {"partial", "unsupported"} for item in coverage))
         self.assertTrue(all(
             item["status"] == "unsupported" and not item["detectors"]
             or item["status"] == "partial" and item["detectors"]
             for item in coverage
         ))
-        self.assertIn("Vulnerable dependencies", {
-            item["category"] for item in coverage if item["status"] == "unsupported"
-        })
+        indexed = {item["category"]: item for item in coverage}
+        self.assertEqual(indexed["Vulnerable dependencies"]["status"], "partial")
+        for category in (
+            "Mass assignment",
+            "Missing rate limits",
+            "Missing security headers",
+            "Improper error handling",
+            "Weak input validation",
+        ):
+            self.assertEqual(indexed[category]["status"], "partial")
 
     def test_finds_sql_built_from_strings_without_a_request_object(self):
         found = scan_source(

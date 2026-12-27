@@ -36,7 +36,9 @@ function Detail({ finding: f, siblings, openIssue, busy, act }) {
       <Severity value={f.severity} />
       <h1>{f.guide.title}</h1>
       <p className="detail-meta">
-        <span className="mono">{f.file}:{f.line}{f.line_end !== f.line ? `–${f.line_end}` : ''}</span>
+        <a className="mono source-location-link" href="#source-evidence">
+          {f.file}:{f.line}{f.line_end !== f.line ? `–${f.line_end}` : ''}
+        </a>
         {' · '}{f.project_name}{' · '}{stateOf(f)}
       </p>
       <dl className="finding-facts">
@@ -46,7 +48,7 @@ function Detail({ finding: f, siblings, openIssue, busy, act }) {
         <div><dt>Rule ID</dt><dd className="mono">{f.rule_id}</dd></div>
         <div><dt>Detection status</dt><dd>{f.finding_status || 'potential'}</dd></div>
       </dl>
-      <h2>Matched source</h2>
+      <h2 id="source-evidence">Matched source · {f.file}:{f.line}</h2>
       {f.evidence
         ? <CodeEvidence finding={f} />
         : <p className="muted">No source snippet was returned by the scanner.</p>}

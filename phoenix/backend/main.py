@@ -141,7 +141,7 @@ class AcceptBlindSpotInput(BaseModel):
     reason: str = Field(min_length=3, max_length=1000)
 
 class RuntimeFindingStatusInput(BaseModel):
-    status: str = Field(pattern="^(open|investigating|resolved|accepted_risk)$")
+    status: str = Field(pattern="^(open|investigating|resolved|false_positive|accepted_risk)$")
 
 def admin(x_admin_key: str = Header("")):
     if not secrets.compare_digest(x_admin_key.encode(), os.environ["PHOENIX_ADMIN_KEY"].encode()):
@@ -565,24 +565,48 @@ def runtime_events(
     actor: str = Depends(admin),
 ):
     project_owned_by(project, actor)
-    clauses = ["project=?"]
+    clauses = ["e.project=?"]
     values: list[object] = [project]
     if before_id is not None:
-        clauses.append("id<?")
+        clauses.append("e.id<?")
         values.append(before_id)
     if category:
-        clauses.append("category=?")
+        clauses.append("e.category=?")
         values.append(category)
     if severity:
-        clauses.append("severity=?")
+        clauses.append("e.severity=?")
         values.append(severity)
     values.append(limit)
     items = query(
-        f"""SELECT id,project AS project_id,event_id,event_type,ts,source,category,severity,message,details,rule,finding_id
-            FROM runtime_events WHERE {' AND '.join(clauses)}
-            ORDER BY id DESC LIMIT ?""",
+        f"""SELECT e.id,e.project AS project_id,e.event_id,e.event_type,e.ts,e.source,e.category,
+                   e.severity,e.message,e.details,e.rule,e.finding_id,e.detection_status,
+                   e.classification,
+                   f.classification AS finding_classification,
+                   f.confidence AS finding_confidence,
+                   f.severity AS finding_severity,
+                   f.updated_at AS finding_updated_at
+            FROM runtime_events e
+            LEFT JOIN runtime_findings f ON f.id=e.finding_id AND f.project=e.project
+            WHERE {' AND '.join(clauses)}
+            ORDER BY e.id DESC LIMIT ?""",
         tuple(values),
     )
+    for item in items:
+        try:
+            details = json.loads(item["details"])
+        except (TypeError, json.JSONDecodeError):
+            details = {}
+        simulated = (
+            isinstance(details, dict) and details.get("is_simulated") is True
+        ) or (
+            "simulator" in item["source"].lower()
+            and item["message"].lstrip().startswith("[SIMULATED]")
+        )
+        item["activity_kind"] = (
+            "simulated_security_event" if simulated
+            else "website_telemetry" if "phoenix test website" in item["source"].lower()
+            else "runtime_telemetry"
+        )
     project_state = query(
         """SELECT runtime_status,runtime_last_event_at,runtime_last_heartbeat_at,
                   runtime_connection_attempt_at,created_at
@@ -854,7 +878,7 @@ def state(project: str, actor: str = Depends(admin)):
     runtime_findings = query(
         """SELECT id,project,title,severity,confidence,analysis_type,rule,route,event_ids,
                   first_seen,last_seen,observation_count,explanation,remediation,status,
-                  simulated,scenario_id
+                  simulated,scenario_id,category,classification,description
            FROM runtime_findings WHERE project=? ORDER BY last_seen DESC,id DESC""",
         (project,),
     )

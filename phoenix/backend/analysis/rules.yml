@@ -397,3 +397,87 @@ rules:
     pattern-either:
       - pattern-regex: (?i)`\s*(SELECT\s[^`]*\sFROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b[^`]*\$\{[^`]*`
       - pattern-regex: (?i)"\s*(SELECT\s[^"\n]*\sFROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b[^"\n]*"\s*\+\s*[A-Za-z_]
+
+  - id: phoenix.mass-assignment
+    languages: [javascript, typescript]
+    message: Request fields are copied onto a model without an allowlist.
+    severity: WARNING
+    metadata:
+      category: Mass Assignment
+      confidence: medium
+      root_cause: Request-controlled fields are assigned to a model as a group.
+      impact: A caller may change properties that were not intended to be editable.
+      recommended_fix: Copy only explicitly allowed fields after validating their types and authorization.
+      security_property: Clients must not set privileged or unreviewed model properties.
+    pattern-either:
+      - pattern: Object.assign($MODEL, $REQ.body)
+      - pattern: $MODEL.update($REQ.body)
+
+  - id: phoenix.route-without-rate-limit
+    languages: [javascript, typescript]
+    message: A state-changing route is declared without a visible rate-limit middleware.
+    severity: WARNING
+    metadata:
+      category: Missing Rate Limiting
+      confidence: low
+      root_cause: The route declaration does not show a rate-limit middleware.
+      impact: Repeated requests may consume resources or repeatedly trigger a sensitive action.
+      recommended_fix: Apply per-identity and per-route quotas with appropriate burst limits.
+      security_property: Sensitive operations must have explicit request-rate controls.
+    pattern-either:
+      - pattern: $ROUTER.post($PATH, $HANDLER)
+      - pattern: $ROUTER.put($PATH, $HANDLER)
+      - pattern: $ROUTER.patch($PATH, $HANDLER)
+
+  - id: phoenix.disabled-content-security-policy
+    languages: [javascript, typescript]
+    message: Content Security Policy is explicitly disabled in the security-header configuration.
+    severity: WARNING
+    metadata:
+      category: Missing Security Headers
+      confidence: medium
+      root_cause: The header configuration disables Content Security Policy.
+      impact: Browsers lose a defense-in-depth control against some injected content.
+      recommended_fix: Configure a restrictive Content Security Policy suited to the application.
+      security_property: Browser security headers must remain enabled and intentionally configured.
+    pattern-regex: 'helmet\([^)]*contentSecurityPolicy:\s*false'
+
+  - id: phoenix.improper-error-response
+    languages: [javascript, typescript]
+    message: An internal error message is returned to the caller.
+    severity: WARNING
+    metadata:
+      category: Improper Error Handling
+      confidence: medium
+      root_cause: An exception message is sent directly in an HTTP response.
+      impact: Internal implementation details may be exposed to a caller.
+      recommended_fix: Return a generic error response and log diagnostic details server-side.
+      security_property: Error responses must not reveal internal exception details.
+    pattern: $RES.status(500).send($ERROR.message)
+
+  - id: phoenix.weak-input-validation
+    languages: [javascript, typescript]
+    message: Request-controlled numeric input is converted without a visible range check.
+    severity: WARNING
+    metadata:
+      category: Weak Input Validation
+      confidence: low
+      root_cause: Numeric conversion alone does not validate the permitted range or business meaning.
+      impact: Unexpected values may reach calculations or persistence code.
+      recommended_fix: Validate type, finiteness, range, and business constraints before use.
+      security_property: Untrusted values must be validated against explicit application constraints.
+    pattern: Number($REQ.body.$FIELD)
+
+  - id: phoenix.unsafe-serializer-dependency
+    languages: [javascript, typescript]
+    message: The node-serialize package is imported; avoid unsafe object deserialization.
+    severity: ERROR
+    metadata:
+      category: Vulnerable Dependencies
+      confidence: medium
+      root_cause: The imported serializer can interpret serialized values as live objects.
+      impact: Unsafe deserialization may create executable or privileged object state.
+      recommended_fix: Remove the serializer and use JSON parsing plus explicit schema validation.
+      security_property: Dependencies must not deserialize untrusted data into executable objects.
+    pattern-either:
+      - pattern: import $SERIALIZER from "node-serialize"

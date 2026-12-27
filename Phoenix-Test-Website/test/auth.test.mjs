@@ -33,6 +33,15 @@ test('authenticates an existing user with exact credentials', () => {
   db.close();
 });
 
+test('parameterized authentication handles usernames containing SQL punctuation', () => {
+  const db = createDatabase();
+  assert.deepEqual(
+    login(db, "o'brien", 'valid-brien-hash'),
+    { id: 3, username: "o'brien" }
+  );
+  db.close();
+});
+
 test('rejects an incorrect password', () => {
   const db = createDatabase();
   assert.equal(login(db, 'alice', 'wrong-password'), null);

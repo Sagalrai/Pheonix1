@@ -37,7 +37,8 @@ AI finding analysis, AI-generated explanations, and repair generation/applicatio
   If the backend is already running and you want to start both dashboards manually, use `npm run dev:3001` and `npm run dev:3002` in separate terminals from `dashboard/`. The instances use `.phoenix-build` and `.phoenix-build-3002`, respectively, so their Next.js development state and lock files remain isolated. Both use the backend at `http://localhost:8000`; the backend permits only the explicitly configured dashboard origin plus these local loopback origins.
 - **Home**: what to fix first, recent attack attempts and missing setup.
 - **Coverage**: detector-backed category status, confidence, last scan/event, open findings, accepted risks and unsupported areas.
-- **Findings**: deterministic rule findings with exact source path, line range, excerpt, rule ID, confidence and explanation. Filter by severity/category and navigate findings in the same file.
+- **Findings**: deterministic source-only findings with exact source path, line range, excerpt, rule ID, confidence and explanation. Filter by severity/category and navigate findings in the same file.
+- **Monitoring**: live-polled runtime activity with separate labels for simulated indicators, website telemetry, and behavioral anomalies; persisted findings include correlated evidence.
 - **Attacks**: suspicious requests reported by connected apps, with what to do about each.
 - **Setup**: projects and independent runtime and source connections.
 
@@ -45,12 +46,12 @@ Issues are ordered by severity, scanner confidence and whether monitoring saw re
 
 The Coverage page is a deterministic inventory of Phoenix's existing rules and runtime signals, not a claim of complete security testing. Partial detectors cover only their listed patterns; unsupported categories are not assessed. Missing or stale runtime telemetry is shown as a visibility gap and never as evidence of safety.
 
-Phoenix does not yet provide a separate isolated vulnerability lab or end-to-end scenario-to-finding runner.
+The neighboring demo storefront keeps its normal authentication parameterized. Its unimported `security-fixtures/catalog.mjs` file is an isolated source-analysis catalog; Phoenix scans its real code patterns without exposing them as application routes.
 
 ## Try the demo
 
     cd ../Phoenix-Test-Website
-    npm run demo:reset   # puts the SQL injection back into lib/auth.mjs
+    npm run demo:reset   # verifies isolated fixtures without changing production auth
 
 Then scan the sample project.
 
@@ -88,7 +89,7 @@ The agent connects at website server startup and sends authenticated heartbeats 
 
 Runtime events include server-side timestamps, project identity, event type, severity and source. Request logs contain method, path, status and duration only: query strings, headers, cookies and request bodies are not recorded. Events are redacted and retained for up to 90 days (with a per-project cap). The Log Inspection stream polls every second and shows the last accepted event time independently from runtime status.
 
-After storing a runtime event, Phoenix evaluates server-side signatures, event types, and short-window correlations. Matching observations are linked to an idempotently persisted runtime finding with severity, confidence, route, timestamps, evidence, explanation, remediation, and a review status. Repeated API request and error bursts use a statistical baseline only when enough history exists; otherwise Phoenix labels the alert heuristic. Simulator events retain their explicit simulated marker, and a finding from them describes detected synthetic indicators rather than a real or successful attack. **Monitoring** shows active findings and correlated evidence; **Log Inspection** shows the rule and finding ID for linked events.
+After storing a runtime event, Phoenix evaluates server-side signatures, event types, and short-window correlations. Matching observations are linked to an idempotently persisted runtime finding with severity, confidence, route, timestamps, evidence, explanation, remediation, and a review status. Each of the nine synthetic simulator scenarios has a deterministic event-type rule and is eligible for an immediate indicator finding; repeated API request and error bursts use a statistical baseline only when enough history exists, otherwise Phoenix labels the alert heuristic. Simulator events retain their explicit simulated marker, and a finding from them describes detected synthetic indicators rather than a real or successful attack. **Monitoring** polls new activity and shows persisted findings with correlated evidence; **Log Inspection** shows the rule and finding ID for linked events.
 
 The legacy event receiver accepts project connection tokens at `POST /events`. Phoenix derives the project from the token and never trusts a project ID supplied by the website.
 
